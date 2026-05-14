@@ -62,7 +62,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 ## Requirements checklist
 
-- [ ] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
+- [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
 - [ ] POST /aggregator/takehome/process — actions + balance lookup
 - [ ] POST /reports/rtp/users — per-user RTP
 - [ ] POST /reports/rtp/casino — casino-wide RTP

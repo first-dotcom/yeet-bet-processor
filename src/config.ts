@@ -27,6 +27,13 @@ const EnvSchema = Type.Object({
 export type Config = Static<typeof EnvSchema>
 const Check = TypeCompiler.Compile(EnvSchema)
 
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ConfigError'
+  }
+}
+
 function loadConfig(): Config {
   const raw = {
     NODE_ENV: process.env.NODE_ENV,
@@ -40,8 +47,7 @@ function loadConfig(): Config {
   }
   if (!Check.Check(raw)) {
     const errors = [...Check.Errors(raw)].map((e) => `${e.path}: ${e.message}`)
-    console.error(`Invalid env configuration:\n  ${errors.join('\n  ')}`)
-    process.exit(1)
+    throw new ConfigError(`Invalid env configuration:\n  ${errors.join('\n  ')}`)
   }
   return raw as Config
 }

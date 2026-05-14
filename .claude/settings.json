@@ -11,10 +11,7 @@
       "Read(**/.env)",
       "Read(**/.env.*)"
     ],
-    "allow": [
-      "Bash(*)",
-      "mcp__github__*"
-    ]
+    "allow": ["Bash(*)", "mcp__github__*"]
   },
   "autoUpdates": false
 }
