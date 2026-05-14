@@ -33,15 +33,6 @@ const hmac: FastifyPluginAsync<HmacPluginOptions> = async (fastify, opts) => {
       parseDone(httpError(400, 'Invalid JSON'))
     }
   })
-
-  fastify.setErrorHandler((err, _req, reply) => {
-    const code = (err as { statusCode?: number }).statusCode ?? reply.statusCode
-    if (code === 403) {
-      reply.code(403).type('text/plain').send('')
-      return
-    }
-    reply.send(err)
-  })
 }
 
 export const hmacPlugin = fp(hmac, { name: 'hmac' })

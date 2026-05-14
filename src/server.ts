@@ -1,14 +1,24 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify'
+import { stringifyWithBigInt } from './lib/bigint-json.js'
+import dbPlugin from './plugins/db.js'
+import errorHandlerPlugin from './plugins/error-handler.js'
 import { hmacPlugin } from './plugins/hmac.js'
 import { healthRoute } from './routes/health.route.js'
 import { processRoute } from './routes/process.route.js'
 
 const AUTH_HEADER_REDACT_PATH = 'req.headers.authorization'
 
+export interface BuildAppDbOptions {
+  databaseUrl: string
+  poolMax?: number
+  poolMin?: number
+}
+
 export interface BuildAppOptions {
   secret: string
+  db?: BuildAppDbOptions
   logger?: FastifyServerOptions['logger']
   bodyLimit?: number
 }
@@ -31,8 +41,25 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   const app = Fastify({
     logger: withAuthRedact(opts.logger),
     ...(opts.bodyLimit !== undefined ? { bodyLimit: opts.bodyLimit } : {}),
+    ajv: {
+      customOptions: {
+        removeAdditional: false,
+        useDefaults: true,
+        coerceTypes: false,
+        allErrors: false,
+      },
+    },
   })
+  app.setReplySerializer((payload) => stringifyWithBigInt(payload))
+  if (opts.db) {
+    await app.register(dbPlugin, {
+      databaseUrl: opts.db.databaseUrl,
+      ...(opts.db.poolMax !== undefined ? { poolMax: opts.db.poolMax } : {}),
+      ...(opts.db.poolMin !== undefined ? { poolMin: opts.db.poolMin } : {}),
+    })
+  }
   await app.register(hmacPlugin, { secret: opts.secret })
+  await app.register(errorHandlerPlugin)
   await app.register(healthRoute)
   await app.register(processRoute)
   return app
@@ -54,6 +81,11 @@ if (isEntrypoint()) {
     const { config } = await import('./config.js')
     const app = await buildApp({
       secret: config.HMAC_SECRET,
+      db: {
+        databaseUrl: config.DATABASE_URL,
+        poolMax: config.DATABASE_POOL_MAX,
+        poolMin: config.DATABASE_POOL_MIN,
+      },
       logger: { level: config.LOG_LEVEL },
       bodyLimit: config.REQUEST_BODY_LIMIT_BYTES,
     })

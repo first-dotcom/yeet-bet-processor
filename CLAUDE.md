@@ -63,10 +63,10 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 ## Requirements checklist
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
-- [ ] POST /aggregator/takehome/process — actions + balance lookup
+- [~] POST /aggregator/takehome/process — actions + balance lookup (balance lookup done in b2; actions in b3+)
 - [ ] POST /reports/rtp/users — per-user RTP
 - [ ] POST /reports/rtp/casino — casino-wide RTP
-- [ ] GET /health — unauthenticated
+- [x] GET /health — unauthenticated
 - [ ] Atomic batch per request (single Postgres transaction)
 - [ ] Bet/win/rollback semantics per spec §2.1
 - [ ] Pre-rollback (rollback before original → original noop'd)

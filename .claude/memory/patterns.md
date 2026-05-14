@@ -14,7 +14,7 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 - Plugin takes `secret` via options (`{ secret: string }`) — server.ts passes `config.HMAC_SECRET`. Keeps the plugin pure/testable.
 - `crypto.timingSafeEqual` with length pre-check (function throws on mismatch — pre-check makes it safe)
 - Authorization header redacted from Pino logs
-- 403 empty-body invariant enforced via `fastify.setErrorHandler` inside the plugin (see [[bugs#BUG-1]])
+- 403 empty-body invariant: HMAC plugin throws `Error` with `statusCode: 403`; the global error handler in `src/plugins/error-handler.ts` maps any 403-status error to an empty body (see "Error handler" section below and [[bugs#BUG-1]])
 - Body to `verifyHmac` is the raw `Buffer` — never `JSON.parse(body).then(stringify)`. Spec §8 example proves whitespace differences change the digest.
 
 ## Database access
@@ -24,6 +24,32 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 - All SQL via Drizzle (parameterized; never string-concatenated)
 - Repository pattern: one file per table in `src/db/*.repository.ts`
 - Services depend on repositories; never import Drizzle/pg directly
+- `src/db/client.ts` exports `Db = NodePgDatabase` and `makeDb({ connectionString, max?, min? }): { db, pool }` — used by both the Fastify db plugin and standalone scripts (seed, runner, benchmark).
+- `src/plugins/db.ts` is `fp`-wrapped, async; on register it (a) constructs the pool via `makeDb`, (b) issues `SELECT 1` to fail fast on bad credentials/host, (c) decorates `fastify.db` and `fastify.pool`, (d) registers an `onClose` hook that calls `pool.end()`.
+- Repositories: pure functions taking `db: Db` as their first arg; return plain TS objects (never raw Drizzle row types) so service/test code never depends on Drizzle internals.
+
+## Error handler
+
+- One consolidated `setErrorHandler` lives in `src/plugins/error-handler.ts`, fp-wrapped; `src/server.ts` registers it AFTER plugins that throw (db, hmac) but before routes can reply to clients.
+- Plugins must NEVER call `setErrorHandler` themselves. Throw plain `Error` with `statusCode` (auth: 403) or a `DomainError` subclass (business rules) and let the consolidated handler shape the response.
+- Mapping rules:
+  - `statusCode === 403` → empty `text/plain` body (HMAC contract)
+  - `instanceof DomainError` → `{ code, message }` with HTTP status from `httpStatusForCode(code)`: 100→400, 103→404, 200/201/202→422
+  - everything else → `reply.send(err)` (Fastify default 5xx/4xx envelope)
+- `httpStatusForCode` lives in the same plugin and switches on the values from `models/errors.ts`'s `ErrorCode` frozen object. Use an exhaustive `switch` with a `never` guard — TypeScript will fail at compile time if a new `ErrorCode` is added without mapping, preventing silent 500s.
+
+## BigInt reply serializer
+
+- `src/lib/bigint-json.ts` exports `bigintReplacer` (JSON.stringify replacer) and `stringifyWithBigInt(payload)` — both throw `RangeError` if the bigint is outside `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]`.
+- `buildApp()` calls `app.setReplySerializer((p) => stringifyWithBigInt(p))` so any service returning `{ balance: bigint }` becomes `{ "balance": <number> }` on the wire.
+- Routes do NOT declare a `response` schema for endpoints that return BigInt-bearing payloads — Fastify's `fast-json-stringify` doesn't natively understand BigInt, so the response-schema path bypasses our reply serializer. Use body schemas only.
+- Acceptance test asserts the EXACT serialized string `'{"balance":74322001}'` (not `toEqual`) so we'd catch any quoting / scientific-notation regression immediately.
+
+## Schemas (TypeBox)
+
+- TypeBox primitives live in `src/schemas/common.ts` (`UserId`, `Currency`); per-endpoint composites live in `src/schemas/<endpoint>.ts` and re-export both the schema and the `Static<typeof X>` type alias.
+- Body validation only — no `response` schemas (see "BigInt reply serializer" above).
+- Ajv is configured in `buildApp()` with `removeAdditional: false, useDefaults: true, coerceTypes: false, allErrors: false`. Combined with each schema's `additionalProperties: false`, unknown fields produce a 400 at the boundary instead of being silently stripped (see [[bugs#BUG-3]] for the original Fastify default and why we override it).
 
 ## Money handling
 
