@@ -11,3 +11,4 @@ test
 benchmark-results.txt
 test-results.txt
 error.txt
+.claude/

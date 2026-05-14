@@ -10,24 +10,24 @@ src/
 ├── server.ts                       # boot: register plugins + routes
 ├── config.ts                       # env validation via TypeBox
 ├── plugins/                        # cross-cutting Fastify plugins
-│   ├── db.ts                       # decorates app.db (Drizzle)
-│   ├── hmac.ts                     # contentTypeParser w/ HMAC verify
-│   └── error-handler.ts            # domain error → HTTP mapping
+│   ├── db.ts
+│   ├── hmac.ts
+│   └── error-handler.ts
 ├── routes/                         # HTTP layer — thin handlers
-│   ├── process.route.ts            # POST /aggregator/takehome/process
-│   ├── rtp-users.route.ts          # POST /reports/rtp/users
-│   ├── rtp-casino.route.ts         # POST /reports/rtp/casino
-│   └── health.route.ts             # GET /health
+│   ├── process.route.ts
+│   ├── rtp-users.route.ts
+│   ├── rtp-casino.route.ts
+│   └── health.route.ts
 ├── services/                       # business logic
-│   ├── wallet.service.ts           # action processing
-│   └── rtp.service.ts              # RTP aggregation
+│   ├── wallet.service.ts
+│   └── rtp.service.ts
 ├── models/                         # domain types + pure operations
 │   ├── account.ts
 │   ├── action.ts
 │   └── transaction.ts
 ├── db/                             # data access
-│   ├── client.ts                   # pg pool + Drizzle init
-│   ├── schema.ts                   # Drizzle tables
+│   ├── client.ts
+│   ├── schema.ts
 │   ├── accounts.repository.ts
 │   └── actions.repository.ts
 ├── schemas/                        # TypeBox API contracts (centralized)
@@ -39,24 +39,29 @@ src/
     └── hmac.ts
 \`\`\`
 
-**Layer rules (Claude Code MUST follow):**
-- `routes/` imports from `services/`, `schemas/`, `plugins/`. NEVER imports `db/` directly. NEVER contains SQL.
+## Layer rules (enforced)
+
+- `routes/` imports from `services/`, `schemas/`, `plugins/`. NEVER imports `db/`. NEVER contains SQL.
 - `services/` imports from `models/`, `db/*.repository.ts`. NEVER imports Fastify, `routes/`.
 - `models/` imports nothing internal. Pure types + pure functions.
-- `db/*.repository.ts` imports from `db/schema.ts`, `models/` (types only), Drizzle. NEVER imports `services/`, `routes/`, Fastify.
-- `schemas/` imports nothing internal. TypeBox schemas only.
-- `plugins/` is the only place that integrates Fastify with framework-agnostic code.
+- `db/*.repository.ts` imports `db/schema.ts`, `models/` (types). NEVER imports `services/`, `routes/`, Fastify.
+- `schemas/` imports nothing internal.
+- `plugins/` is the only place that integrates Fastify with non-Fastify code.
 - `lib/` is the only place safe to import from anywhere.
 
-New route → new file in `routes/`, register in `server.ts`.
-New service operation → method on existing service file.
-New DB table → edit `db/schema.ts`, regenerate migration, add repository.
-New TypeBox schema → file in `schemas/`.
-
 ## Stack
+
 TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox, Vitest + fast-check, Pino, autocannon.
 
+## Memory — read before implementing
+
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D19). READ FIRST.
+- `.claude/memory/patterns.md` — code patterns to follow.
+- `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
+- `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
+
 ## Requirements checklist
+
 - [ ] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
 - [ ] POST /aggregator/takehome/process — actions + balance lookup
 - [ ] POST /reports/rtp/users — per-user RTP
@@ -67,51 +72,30 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - [ ] Pre-rollback (rollback before original → original noop'd)
 - [ ] Idempotency on action_id; rejection cached (Stripe pattern)
 - [ ] Non-negative balance globally
-- [ ] Cross-round exploit (Story 1) documented as known gap
+- [ ] Cross-round exploit documented as known gap with failing test
 - [ ] RTP excludes rolled-back from sums; rolled-back tracked separately
 - [ ] T8: rounds = unique game_ids with ≥1 surviving applied bet
-- [ ] Docker Compose boots clean
+- [ ] Docker Compose boots clean (phase C)
 - [ ] Seed script creates accounts
 - [ ] RTP runner ~95%, ±1% tolerance
-- [ ] Performance: p99 < 100ms process, ≥3000 req/s
+- [ ] Performance: p99 < 100ms process, ≥ 3000 req/s
 - [ ] Security: HMAC constant-time, no secret in logs, parameterized SQL, no negative balance under load
 
-## Memory
+## Quick reference
 
-### Patterns
-- HMAC inside `addContentTypeParser` BEFORE JSON.parse; never via onRequest/preValidation hook
-- `SELECT … FOR UPDATE` on accounts(user_id, currency) inside transaction for all writes
-- BigInt for money columns; custom JSON serializer at response boundary
-- Error codes (100/103/200/201/202) in body for 4xx domain rejections; HTTP 400/403 for transport/validation
+**File suffixes:** `.route.ts` (HTTP), `.service.ts` (logic), `.repository.ts` (SQL), `.spec.ts` (tests)
 
-### Naming
-- accounts(user_id TEXT, currency TEXT, balance BIGINT NOT NULL, PRIMARY KEY (user_id, currency))
-- actions(action_id UUID PRIMARY KEY, user_id, currency, game_id, action_type, amount, original_action_id, status, tx_id, error_code, created_at)
-- action.status enum: applied | rejected | rolled_back | pre_rollback_pending | noop_matched_pre_rollback
-- File suffixes: `.route.ts`, `.service.ts`, `.repository.ts` (explicit, greppable)
+**Action status enum:** `applied | rejected | rolled_back | pre_rollback_pending | noop_matched_pre_rollback`
 
-### Test structure
-- test/unit/      — service-level pure tests (one file per service)
-- test/integration/ — HTTP + DB end-to-end against running app + db (one file per route)
-- test/properties/ — fast-check invariants
+**Error codes:**
+- 100 = insufficient_funds
+- 103 = account_not_found
+- 200 = idempotency_conflict
+- 201 = rollback_of_rollback
+- 202 = original_not_rollbackable
 
-### Recurring bugs to avoid
-(populated as we hit them)
-
-### Performance baselines
-(populated after benchmarks)
-
-### Security decisions
-- HMAC_SECRET min length 1 in config (spec example uses 4-char "test"); README warns prod needs strong secret
-- Pino redacts req.headers.authorization
-- All SQL via Drizzle parameterized
-- timingSafeEqual with length pre-check
-
-## Decisions log (spec-silent items resolved)
-- Rollback: Story 1 spec-literal; cross-round (bet→rollback→win) documented as known gap with industry rationale
-- Unknown user → reject code 103
-- (user_id, currency) composite PK on accounts
-- POST for RTP endpoints (HMAC over body, spec-compliant)
-- T8: rounds counts only game_ids with ≥1 surviving applied bet (math-consistency)
-- Error codes: 100 insufficient_funds | 103 account_not_found | 200 idempotency_conflict | 201 rollback_of_rollback | 202 original_not_rollback-able
-- Rejected actions cached (Stripe pattern); replay of rejected returns same rejection
+**HTTP mapping:**
+- Domain errors → 4xx body `{ code, message }`
+- Validation → 400
+- Auth → 403 empty body
+- Internal → 500
