@@ -1,0 +1,17 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: yeet
+      POSTGRES_PASSWORD: yeet
+      POSTGRES_DB: yeet
+    ports: ["5433:5432"]           # host:container — host 5433 to avoid system Postgres on 5432
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U yeet"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.local
+coverage/
+*.log
+.DS_Store
+benchmark-results.txt
+test-results.txt
+schema-dump.txt
+error.txt

@@ -1,0 +1,49 @@
+import 'dotenv/config'
+import { type Static, Type } from '@sinclair/typebox'
+import { TypeCompiler } from '@sinclair/typebox/compiler'
+
+const EnvSchema = Type.Object({
+  NODE_ENV: Type.Union([
+    Type.Literal('development'),
+    Type.Literal('production'),
+    Type.Literal('test'),
+  ]),
+  PORT: Type.Integer({ minimum: 1, maximum: 65535 }),
+  DATABASE_URL: Type.String({ minLength: 1 }),
+  HMAC_SECRET: Type.String({ minLength: 1 }),
+  LOG_LEVEL: Type.Union([
+    Type.Literal('fatal'),
+    Type.Literal('error'),
+    Type.Literal('warn'),
+    Type.Literal('info'),
+    Type.Literal('debug'),
+    Type.Literal('trace'),
+  ]),
+  DATABASE_POOL_MAX: Type.Integer({ minimum: 1, maximum: 200 }),
+  DATABASE_POOL_MIN: Type.Integer({ minimum: 0 }),
+  REQUEST_BODY_LIMIT_BYTES: Type.Integer({ minimum: 1024 }),
+})
+
+export type Config = Static<typeof EnvSchema>
+const Check = TypeCompiler.Compile(EnvSchema)
+
+function loadConfig(): Config {
+  const raw = {
+    NODE_ENV: process.env.NODE_ENV,
+    PORT: process.env.PORT ? Number(process.env.PORT) : undefined,
+    DATABASE_URL: process.env.DATABASE_URL,
+    HMAC_SECRET: process.env.HMAC_SECRET,
+    LOG_LEVEL: process.env.LOG_LEVEL ?? 'info',
+    DATABASE_POOL_MAX: Number(process.env.DATABASE_POOL_MAX ?? 20),
+    DATABASE_POOL_MIN: Number(process.env.DATABASE_POOL_MIN ?? 2),
+    REQUEST_BODY_LIMIT_BYTES: Number(process.env.REQUEST_BODY_LIMIT_BYTES ?? 65536),
+  }
+  if (!Check.Check(raw)) {
+    const errors = [...Check.Errors(raw)].map((e) => `${e.path}: ${e.message}`)
+    console.error(`Invalid env configuration:\n  ${errors.join('\n  ')}`)
+    process.exit(1)
+  }
+  return raw as Config
+}
+
+export const config = loadConfig()
