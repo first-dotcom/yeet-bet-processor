@@ -1,6 +1,6 @@
 # Yeet Bet Processor
 
-Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, wins, cross-request idempotency, and balance lookups under HMAC-SHA256 authentication (**b4-redux** current; rollbacks + pre-rollback = b5-redux). Separate endpoints serve RTP (return-to-player) reports.
+Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, wins, and rollbacks (with pre-rollback persistence and in-batch G1 target resolution), cross-request idempotency, and balance lookups under HMAC-SHA256 authentication (**b5-redux** current — all spec scenarios A–J implemented). Separate endpoints serve RTP (return-to-player) reports.
 
 ## Quick start
 
@@ -92,11 +92,13 @@ Domain errors return a `{ code, message }` body:
 | 100 | Insufficient funds (also returned for a replay of a cached rejection) | 400 |
 | 103 | Account not found (unknown user_id / currency) | 404 |
 | 200 | Idempotency conflict — replayed `action_id` with a different payload, or a within-request duplicate `action_id` | 422 |
+| 201 | Cannot roll back a rollback action (target is itself a rollback row) | 422 |
+| 202 | Original action is not in a rollback-able state (rejected / already rolled back / pending pre-rollback / noop-matched target, or cross-account scope mismatch — single generic message, no sub-case oracle) | 422 |
 | 204 | Sum of action amounts OR resulting balance exceeds `MAX_SAFE_INTEGER` (route-layer sum guard + service-side pre-write balance-range guard per D39) | 400 |
 | 205 | Unsupported media type (non-JSON content-type) | 415 |
 
-Codes **201 / 202** (rollback errors) are reserved for b5-redux and not yet active. Code
-**203** (mixed-batch) is **retired** — mixed bet/win/rollback batches are permitted per spec
+Codes **201 / 202** are active as of b5-redux (`decisions.md#D40`). Code **203**
+(mixed-batch) is **retired** — mixed bet/win/rollback batches are permitted per spec
 §2.1 (`decisions.md#D38`, Q5 Option E).
 
 HTTP-level:
@@ -106,8 +108,14 @@ HTTP-level:
 
 ## Acceptance scenarios
 
-b4-redux implements and tests scenarios **A, B, C, D, E, F, H**. G/I/J (rollback /
-pre-rollback) arrive in b5-redux. Scenario K is omitted (spec typo — not defined).
+All spec scenarios **A–J** are implemented and tested. Scenario K is omitted (spec
+typo — not defined, `decisions.md#D16`).
+
+When a batch contains both successfully-applied and rejected rollback actions, the
+response is HTTP 200 with all actions in the `transactions` array; rejected rows are
+signaled by `tx_id: null` (per `decisions.md#D40` Q1, every non-rejected row has a
+non-null `tx_id`). This implicit signal avoids adding a `status` field to the wire
+response, which would deviate from spec §2.1's documented shape.
 
 | Scenario | Behavior | Status |
 |---|---|---|
@@ -118,14 +126,28 @@ pre-rollback) arrive in b5-redux. Scenario K is omitted (spec typo — not defin
 | H | Replay returns original tx_id (idempotency) | ✅ b3-redux |
 | D | Bet + win in one call | ✅ b4-redux |
 | F | Bet then win, separate calls | ✅ b4-redux |
-| G | Bet then rollback restores balance | ⏳ b5-redux |
-| I | Pre-rollback noops a later matching bet | ⏳ b5-redux |
-| J | Two pre-rollbacks noop a later bet + win | ⏳ b5-redux |
+| G | Bet then rollback restores balance | ✅ b5-redux |
+| I | Pre-rollback noops a later matching bet | ✅ b5-redux |
+| J | Two pre-rollbacks noop a later bet + win | ✅ b5-redux |
 
 ## Assumptions
 
-> Rollback / pre-rollback semantics and the cross-round-exploit known-gap (D1) land with
-> b5-redux. They are intentionally not described here while rollback is unimplemented.
+> **Rollback semantics (b5-redux, `decisions.md#D40`):** a rollback mirrors the target
+> action's balance effect (bet → credit, win → debit) keyed by `original_action_id`;
+> the wallet uses the **target's** stored amount, not any client value. The cross-round
+> exploit (bet→rollback→win against the same `game_id` across requests) is the documented
+> spec-literal known gap (`decisions.md#D1`) — not prevented; production fix is wallet-level
+> reconciliation.
+>
+> - **G1 in-batch resolution:** within one batch, `[bet B1, rollback target=B1]` is
+>   processed in request order; the rollback resolves B1 against same-batch state. A
+>   rollback appearing *before* its target in the same batch is treated as a pre-rollback.
+> - **Pre-rollback noop is scope-matched:** a pre-rollback persisted for one
+>   `(user_id, currency)` does **not** suppress a same-`action_id` bet in another scope
+>   (D26-consistent wallet isolation).
+> - **Spec PDF transcription artifacts:** the PDF's G-Response 2 and J-Request-1
+>   second-rollback `action_id`s are malformed (D16/D23-class); the acceptance tests use
+>   the well-formed UUIDs from the requests.
 
 ### Other assumptions
 

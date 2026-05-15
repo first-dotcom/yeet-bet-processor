@@ -57,7 +57,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 ## Memory — read before implementing
 
-- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D39; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality, revises D38 Open #2). READ FIRST.
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D40; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship). READ FIRST.
 - `.claude/memory/patterns.md` — code patterns to follow.
 - `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
 - `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
@@ -65,14 +65,14 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 ## Requirements checklist
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
-- [~] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK (b3–b5.1 soft-reset to b2). balance lookup b2 ✓; bet + envelope + cross-request idempotency b3-redux ✓; **win + balance-range guard + `finished` optional = b4-redux (current)**; rollback+pre-rollback b5-redux. b6 eliminated. See [[decisions#D38]], [[decisions#D39]].
+- [x] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK complete. balance lookup b2 ✓; bet + envelope + cross-request idempotency b3-redux ✓; win + balance-range guard + `finished` optional b4-redux ✓; **rollback + pre-rollback + in-batch G1 = b5-redux ✓ (all spec scenarios A–J implemented)**. b6 eliminated. See [[decisions#D38]], [[decisions#D39]], [[decisions#D40]].
 - [ ] POST /reports/rtp/users — per-user RTP
 - [ ] POST /reports/rtp/casino — casino-wide RTP
 - [x] GET /health — unauthenticated
 - [x] Atomic batch per request (single Postgres transaction)
 - [x] Bet/win/rollback semantics per spec §2.1 (bet b3; win b4; rollback+pre-rollback b5)
 - [x] Pre-rollback (rollback before original → original noop'd) — b5 (b7 absorbed into b5)
-- [ ] Idempotency on action_id; rejection cached (Stripe pattern)
+- [x] Idempotency on action_id; rejection cached (Stripe pattern) — b3-redux (bet) / b4 (win) / b5-redux (rollback, action-type-discriminated identity tuple)
 - [ ] Non-negative balance globally
 - [ ] Cross-round exploit documented as known gap with failing test
 - [ ] RTP excludes rolled-back from sums; rolled-back tracked separately
@@ -87,7 +87,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 **File suffixes:** `.route.ts` (HTTP), `.service.ts` (logic), `.repository.ts` (SQL), `.spec.ts` (tests)
 
-**Action types (redux track):** bet + cross-request idempotency = b3-redux ✓ · win + balance-range guard + `finished` optional = **b4-redux (current)** · rollback + pre-rollback + in-batch target resolution (G1) = b5-redux. Mixed bet+win+rollback batches permitted (D27 retired, Q5 Option E); code 203 retired; 204 reused for sum/balance overflow (D39). b6 eliminated — idempotency ships in b3-redux (scenario H is a bet replay).
+**Action types (redux track):** bet + cross-request idempotency = b3-redux ✓ · win + balance-range guard + `finished` optional = b4-redux ✓ · **rollback + pre-rollback + in-batch G1 target resolution = b5-redux ✓ (D40 — all scenarios A–J ship)**. Mixed bet+win+rollback batches permitted (D27 retired, Q5 Option E); code 203 retired; 204 reused for sum/balance overflow (D39); 201/202 active (D40). b6 eliminated — idempotency ships in b3-redux (scenario H is a bet replay).
 
 **Action status enum:** `applied | rejected | rolled_back | pre_rollback_pending | noop_matched_pre_rollback`
 

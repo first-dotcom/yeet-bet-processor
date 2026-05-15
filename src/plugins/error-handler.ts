@@ -12,6 +12,8 @@ function httpStatusForCode(code: ErrorCode): number {
     case ErrorCode.ACCOUNT_NOT_FOUND:
       return 404
     case ErrorCode.IDEMPOTENCY_CONFLICT:
+    case ErrorCode.ROLLBACK_OF_ROLLBACK:
+    case ErrorCode.ORIGINAL_NOT_ROLLBACKABLE:
       return 422
     case ErrorCode.UNSUPPORTED_MEDIA_TYPE:
       return 415

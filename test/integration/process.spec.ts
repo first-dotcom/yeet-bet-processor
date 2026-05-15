@@ -1511,3 +1511,1283 @@ describe('process_concurrency_win', () => {
     }
   }, 20000)
 })
+
+// ═════════════════════════ b5-redux: rollback ════════════════════════════
+
+describe('process_acceptance_G_I_J', () => {
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: ACC_USER, currency: ACC_CURR, balance: START_BAL }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('acceptance_G__bet_then_rollback_balance_restored', async () => {
+    const G_BET = '4dbcbf1d-bcf6-43e9-9a62-7d3c0f3c6486'
+    const G_RB = 'c9a9c3a7-e9e8-4f5a-9fdf-1d8a377d1b8f'
+    const G_GID = '1761034000123456789'
+    const r1 = sign({
+      user_id: ACC_USER,
+      currency: ACC_CURR,
+      game: 'acceptance:test',
+      game_id: G_GID,
+      actions: [{ action: 'bet', action_id: G_BET, amount: 100 }],
+    })
+    const res1 = await post(r1.rawBody, r1.authHeader)
+    expect(res1.statusCode).toBe(200)
+    expect(normalizeTxIds(res1.body)).toBe(
+      `{"game_id":"${G_GID}","transactions":[{"action_id":"${G_BET}","tx_id":"<UUID>"}],"balance":74321901}`,
+    )
+
+    const r2 = sign({
+      user_id: ACC_USER,
+      currency: ACC_CURR,
+      game: 'acceptance:test',
+      game_id: G_GID,
+      finished: true,
+      actions: [{ action: 'rollback', action_id: G_RB, original_action_id: G_BET }],
+    })
+    const res2 = await post(r2.rawBody, r2.authHeader)
+    expect(res2.statusCode).toBe(200)
+    expect(normalizeTxIds(res2.body)).toBe(
+      `{"game_id":"${G_GID}","transactions":[{"action_id":"${G_RB}","tx_id":"<UUID>"}],"balance":74322001}`,
+    )
+
+    const ctx = dbCtx()
+    try {
+      const b = await ctx.db.select().from(actions).where(eq(actions.actionId, G_BET))
+      const rb = await ctx.db.select().from(actions).where(eq(actions.actionId, G_RB))
+      expect(b[0]?.status).toBe('rolled_back')
+      expect(rb[0]?.status).toBe('applied')
+      expect(rb[0]?.actionType).toBe('rollback')
+      expect(rb[0]?.amount).toBe(100n)
+      expect(rb[0]?.originalActionId).toBe(G_BET)
+      expect(rb[0]?.txId).not.toBeNull()
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, ACC_USER), eq(accounts.currency, ACC_CURR)))
+      expect(acc[0]?.balance).toBe(74322001n)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('acceptance_I__pre_rollback_then_bet_noops', async () => {
+    const I_RB = '65d57850-5ee3-418b-b1b0-b4975242efcf'
+    const I_TGT = '27710aca-60f9-4259-a9bb-26f75cd05917'
+    const I_GID = '1761032915476894301'
+    const env = {
+      user_id: ACC_USER,
+      currency: ACC_CURR,
+      game: 'acceptance:test',
+      game_id: I_GID,
+      finished: true,
+    }
+
+    const r1 = sign({
+      ...env,
+      actions: [{ action: 'rollback', action_id: I_RB, original_action_id: I_TGT }],
+    })
+    const res1 = await post(r1.rawBody, r1.authHeader)
+    expect(res1.statusCode).toBe(200)
+    expect(res1.json().balance).toBe(74322001)
+    expect(res1.json().transactions[0].action_id).toBe(I_RB)
+    expect(res1.json().transactions[0].tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+
+    const r2 = sign({ ...env, actions: [{ action: 'bet', action_id: I_TGT, amount: 100 }] })
+    const res2 = await post(r2.rawBody, r2.authHeader)
+    expect(res2.statusCode).toBe(200)
+    expect(res2.json().balance).toBe(74322001)
+    expect(res2.json().transactions[0].action_id).toBe(I_TGT)
+    expect(res2.json().transactions[0].tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+
+    const ctx = dbCtx()
+    try {
+      const rb = await ctx.db.select().from(actions).where(eq(actions.actionId, I_RB))
+      const bt = await ctx.db.select().from(actions).where(eq(actions.actionId, I_TGT))
+      expect(rb[0]?.status).toBe('pre_rollback_pending')
+      expect(rb[0]?.amount).toBeNull()
+      expect(rb[0]?.originalActionId).toBe(I_TGT)
+      expect(rb[0]?.txId).not.toBeNull()
+      expect(bt[0]?.status).toBe('noop_matched_pre_rollback')
+      expect(bt[0]?.amount).toBe(100n)
+      expect(bt[0]?.originalActionId).toBeNull()
+      expect(bt[0]?.txId).not.toBeNull()
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('acceptance_J__two_pre_rollbacks_then_bet_win_both_noop', async () => {
+    const J_RB1 = '12af93e7-f208-46f1-9399-4c1668fdd675'
+    const J_RB2 = '85762689-2ab3-40d6-a7cd-e3babb53ae06'
+    const J_BET = 'a2fd2ce9-5184-48b6-bdde-f6ba05d32e01'
+    const J_WIN = '7e4ad25b-b2c2-4eb7-b38e-63e7ddcdab52'
+    const J_GID = '1761032916227566632'
+    const env = {
+      user_id: ACC_USER,
+      currency: ACC_CURR,
+      game: 'acceptance:test',
+      game_id: J_GID,
+      finished: true,
+    }
+
+    const r1 = sign({
+      ...env,
+      actions: [
+        { action: 'rollback', action_id: J_RB1, original_action_id: J_BET },
+        { action: 'rollback', action_id: J_RB2, original_action_id: J_WIN },
+      ],
+    })
+    const res1 = await post(r1.rawBody, r1.authHeader)
+    expect(res1.statusCode).toBe(200)
+    expect(res1.json().balance).toBe(74322001)
+    expect(res1.json().transactions.map((t: { action_id: string }) => t.action_id)).toEqual([
+      J_RB1,
+      J_RB2,
+    ])
+    for (const t of res1.json().transactions) {
+      expect(t.tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+    }
+
+    const r2 = sign({
+      ...env,
+      actions: [
+        { action: 'bet', action_id: J_BET, amount: 100 },
+        { action: 'win', action_id: J_WIN, amount: 200 },
+      ],
+    })
+    const res2 = await post(r2.rawBody, r2.authHeader)
+    expect(res2.statusCode).toBe(200)
+    expect(res2.json().balance).toBe(74322001)
+    for (const t of res2.json().transactions) {
+      expect(t.tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+    }
+
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(and(eq(actions.userId, ACC_USER), eq(actions.currency, ACC_CURR)))
+      const byId = new Map(rows.map((r) => [r.actionId, r]))
+      expect(byId.get(J_RB1)?.status).toBe('pre_rollback_pending')
+      expect(byId.get(J_RB2)?.status).toBe('pre_rollback_pending')
+      expect(byId.get(J_BET)?.status).toBe('noop_matched_pre_rollback')
+      expect(byId.get(J_WIN)?.status).toBe('noop_matched_pre_rollback')
+      expect(byId.get(J_WIN)?.amount).toBe(200n)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_state_machine', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `rb-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  const apply = async (action: object) => {
+    const r = sign({ ...env(), actions: [action] })
+    return post(r.rawBody, r.authHeader)
+  }
+  const RB = (n: number) => `aabbccdd-0000-4000-8000-${String(n).padStart(12, '0')}`
+  const TG = (n: number) => `aabbccdd-1111-4111-8111-${String(n).padStart(12, '0')}`
+
+  test('B1_rollback_of_applied_bet_credits', async () => {
+    expect((await apply({ action: 'bet', action_id: TG(1), amount: 100 })).statusCode).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(1), original_action_id: TG(1) })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+  })
+
+  test('B2_rollback_of_applied_win_debits', async () => {
+    expect((await apply({ action: 'win', action_id: TG(2), amount: 200 })).statusCode).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(2), original_action_id: TG(2) })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+  })
+
+  test('B3_rollback_of_rollback_returns_422_code_201', async () => {
+    expect((await apply({ action: 'bet', action_id: TG(3), amount: 100 })).statusCode).toBe(200)
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(3), original_action_id: TG(3) })).statusCode,
+    ).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(31), original_action_id: RB(3) })
+    expect(res.statusCode).toBe(422)
+    expect(res.body).toBe('{"code":201,"message":"Cannot roll back a rollback action"}')
+  })
+
+  test('B4_rollback_of_rejected_target_returns_422_code_202', async () => {
+    expect((await apply({ action: 'bet', action_id: TG(4), amount: 5000 })).statusCode).toBe(400)
+    const res = await apply({ action: 'rollback', action_id: RB(4), original_action_id: TG(4) })
+    expect(res.statusCode).toBe(422)
+    expect(res.body).toBe(
+      '{"code":202,"message":"Original action is not in a rollback-able state"}',
+    )
+  })
+
+  test('B5_rollback_of_rolled_back_target_returns_422_code_202', async () => {
+    expect((await apply({ action: 'bet', action_id: TG(5), amount: 100 })).statusCode).toBe(200)
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(5), original_action_id: TG(5) })).statusCode,
+    ).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(51), original_action_id: TG(5) })
+    expect(res.statusCode).toBe(422)
+    expect(res.json()).toEqual({
+      code: 202,
+      message: 'Original action is not in a rollback-able state',
+    })
+  })
+
+  test('B6_rollback_of_pre_rollback_pending_target_returns_422_code_202', async () => {
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(6), original_action_id: TG(6) })).statusCode,
+    ).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(61), original_action_id: TG(6) })
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(202)
+  })
+
+  test('B7_rollback_of_noop_matched_target_returns_422_code_202', async () => {
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(7), original_action_id: TG(7) })).statusCode,
+    ).toBe(200)
+    expect((await apply({ action: 'bet', action_id: TG(7), amount: 10 })).statusCode).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(71), original_action_id: TG(7) })
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(202)
+  })
+
+  test('B8_rollback_unknown_target_persists_pre_pending_with_tx_id', async () => {
+    const res = await apply({ action: 'rollback', action_id: RB(8), original_action_id: TG(8) })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+    expect(res.json().transactions[0].tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, RB(8)))
+      expect(rows[0]?.status).toBe('pre_rollback_pending')
+      expect(rows[0]?.txId).not.toBeNull()
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_cross_scope', () => {
+  const UA = `csa-${Date.now()}`
+  const UB = `csb-${Date.now()}`
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [
+        { userId: UA, currency: 'USD', balance: 1000n },
+        { userId: UA, currency: 'EUR', balance: 1000n },
+        { userId: UB, currency: 'USD', balance: 1000n },
+      ],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const TGT = '0c000000-0000-4000-8000-00000000000c'
+  const RBK = '0c000000-1111-4111-8111-00000000000c'
+
+  test('C1_rollback_cross_user_returns_422_code_202', async () => {
+    const a = sign({
+      user_id: UA,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'bet', action_id: TGT, amount: 100 }],
+    })
+    expect((await post(a.rawBody, a.authHeader)).statusCode).toBe(200)
+    const b = sign({
+      user_id: UB,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'rollback', action_id: RBK, original_action_id: TGT }],
+    })
+    const res = await post(b.rawBody, b.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(202)
+  })
+
+  test('C2_rollback_cross_currency_returns_422_code_202', async () => {
+    const a = sign({
+      user_id: UA,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'bet', action_id: TGT, amount: 100 }],
+    })
+    expect((await post(a.rawBody, a.authHeader)).statusCode).toBe(200)
+    const b = sign({
+      user_id: UA,
+      currency: 'EUR',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'rollback', action_id: RBK, original_action_id: TGT }],
+    })
+    const res = await post(b.rawBody, b.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(202)
+  })
+
+  test('C3_pre_rollback_cross_scope_does_not_noop_foreign_bet', async () => {
+    const SHARED = '0c000000-2222-4222-8222-00000000000c'
+    const pa = sign({
+      user_id: UA,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'rollback', action_id: RBK, original_action_id: SHARED }],
+    })
+    expect((await post(pa.rawBody, pa.authHeader)).statusCode).toBe(200)
+    const bb = sign({
+      user_id: UB,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'bet', action_id: SHARED, amount: 100 }],
+    })
+    const res = await post(bb.rawBody, bb.authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(900)
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db.select().from(actions).where(eq(actions.actionId, SHARED))
+      expect(rows[0]?.status).toBe('applied')
+      expect(rows[0]?.userId).toBe(UB)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_pre_rollback', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `pre-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const apply = async (action: object) => {
+    const r = sign({ ...env(), actions: [action] })
+    return post(r.rawBody, r.authHeader)
+  }
+  const RB = (n: number) => `bbccddee-0000-4000-8000-${String(n).padStart(12, '0')}`
+  const TG = (n: number) => `bbccddee-1111-4111-8111-${String(n).padStart(12, '0')}`
+
+  test('D1_pre_rollback_persists_with_tx_id_no_balance_change', async () => {
+    const res = await apply({ action: 'rollback', action_id: RB(1), original_action_id: TG(1) })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+    expect(res.json().transactions[0].tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+  })
+
+  test('D2_pre_rollback_then_matching_bet_noops_with_tx_id', async () => {
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(2), original_action_id: TG(2) })).statusCode,
+    ).toBe(200)
+    const res = await apply({ action: 'bet', action_id: TG(2), amount: 100 })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+    expect(res.json().transactions[0].tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, TG(2)))
+      expect(rows[0]?.status).toBe('noop_matched_pre_rollback')
+      expect(rows[0]?.txId).not.toBeNull()
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('D3_pre_rollback_then_matching_win_noops_with_tx_id', async () => {
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(3), original_action_id: TG(3) })).statusCode,
+    ).toBe(200)
+    const res = await apply({ action: 'win', action_id: TG(3), amount: 100 })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+  })
+
+  test('D4_double_pre_rollback_same_target_second_rejects_202', async () => {
+    expect(
+      (await apply({ action: 'rollback', action_id: RB(4), original_action_id: TG(4) })).statusCode,
+    ).toBe(200)
+    const res = await apply({ action: 'rollback', action_id: RB(41), original_action_id: TG(4) })
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(202)
+  })
+
+  test('D5_pre_rollback_replay_returns_same_pre_pending_tx_id', async () => {
+    const r = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: RB(5), original_action_id: TG(5) }],
+    })
+    const res1 = await post(r.rawBody, r.authHeader)
+    expect(res1.statusCode).toBe(200)
+    const tx = res1.json().transactions[0].tx_id
+    const res2 = await post(r.rawBody, r.authHeader)
+    expect(res2.statusCode).toBe(200)
+    expect(res2.json().transactions[0].tx_id).toBe(tx)
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, RB(5)))
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.status).toBe('pre_rollback_pending')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_g1_in_batch', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `g1-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const send = async (acts: object[]) => {
+    const r = sign({ ...env(), actions: acts })
+    return post(r.rawBody, r.authHeader)
+  }
+  const A = (s: string) => `cc000000-0000-4000-8000-00000000${Buffer.from(s).toString('hex')}`
+
+  test('E1_in_batch_bet_then_rollback_of_sibling_succeeds', async () => {
+    const res = await send([
+      { action: 'bet', action_id: A('a1'), amount: 100 },
+      { action: 'rollback', action_id: A('a2'), original_action_id: A('a1') },
+    ])
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+    const ctx = dbCtx()
+    try {
+      const b = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('a1')))
+      expect(b[0]?.status).toBe('rolled_back')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('E2_in_batch_win_then_rollback_of_sibling_succeeds', async () => {
+    const res = await send([
+      { action: 'win', action_id: A('b1'), amount: 200 },
+      { action: 'rollback', action_id: A('b2'), original_action_id: A('b1') },
+    ])
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+  })
+
+  test('E3_in_batch_rollback_before_target_then_bet_X_noops', async () => {
+    const res = await send([
+      { action: 'rollback', action_id: A('c2'), original_action_id: A('c1') },
+      { action: 'bet', action_id: A('c1'), amount: 100 },
+    ])
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+    const ctx = dbCtx()
+    try {
+      const rb = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('c2')))
+      const bt = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('c1')))
+      expect(rb[0]?.status).toBe('pre_rollback_pending')
+      expect(bt[0]?.status).toBe('noop_matched_pre_rollback')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('E4_in_batch_double_pre_rollback_same_target_second_rejects_202', async () => {
+    const res = await send([
+      { action: 'rollback', action_id: A('d1'), original_action_id: A('d0') },
+      { action: 'rollback', action_id: A('d2'), original_action_id: A('d0') },
+    ])
+    expect(res.statusCode).toBe(200)
+    const ctx = dbCtx()
+    try {
+      const r1 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('d1')))
+      const r2 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('d2')))
+      expect(r1[0]?.status).toBe('pre_rollback_pending')
+      expect(r2[0]?.status).toBe('rejected')
+      expect(r2[0]?.errorCode).toBe(202)
+      expect(r2[0]?.txId).toBeNull()
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('E5_in_batch_two_rollbacks_same_applied_target_second_rejects_202', async () => {
+    const r1 = sign({ ...env(), actions: [{ action: 'bet', action_id: A('e0'), amount: 100 }] })
+    expect((await post(r1.rawBody, r1.authHeader)).statusCode).toBe(200)
+    const res = await send([
+      { action: 'rollback', action_id: A('e1'), original_action_id: A('e0') },
+      { action: 'rollback', action_id: A('e2'), original_action_id: A('e0') },
+    ])
+    expect(res.statusCode).toBe(200)
+    const ctx = dbCtx()
+    try {
+      const x1 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('e1')))
+      const x2 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('e2')))
+      expect(x1[0]?.status).toBe('applied')
+      expect(x2[0]?.errorCode).toBe(202)
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(1000n)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_floor_funding', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  const seed = async (b: bigint) => {
+    U = `rf-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: b }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  }
+  afterEach(async () => {
+    await app.close()
+  })
+  const A = (s: string) => `dd000000-0000-4000-8000-00000000${Buffer.from(s).toString('hex')}`
+
+  test('F1_rollback_of_win_within_balance_succeeds', async () => {
+    await seed(50n)
+    const wr = sign({ ...env(), actions: [{ action: 'win', action_id: A('w1'), amount: 100 }] })
+    expect((await post(wr.rawBody, wr.authHeader)).statusCode).toBe(200)
+    const rb = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r1'), original_action_id: A('w1') }],
+    })
+    const res = await post(rb.rawBody, rb.authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(50)
+  })
+
+  test('F1b_rollback_of_win_insufficient_rejects_code_100', async () => {
+    await seed(1000n)
+    const wr = sign({ ...env(), actions: [{ action: 'win', action_id: A('w2'), amount: 5000 }] })
+    expect((await post(wr.rawBody, wr.authHeader)).statusCode).toBe(200)
+    const sp = sign({ ...env(), actions: [{ action: 'bet', action_id: A('s2'), amount: 5500 }] })
+    expect((await post(sp.rawBody, sp.authHeader)).statusCode).toBe(200)
+    const rb = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r2'), original_action_id: A('w2') }],
+    })
+    const res = await post(rb.rawBody, rb.authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.body).toBe(
+      '{"code":100,"message":"Player has not enough funds to process an action"}',
+    )
+    const ctx = dbCtx()
+    try {
+      const w = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('w2')))
+      expect(w[0]?.status).toBe('applied')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('F2_bet_then_rollback_of_win_trips_pass2_floor', async () => {
+    await seed(1000n)
+    const wr = sign({ ...env(), actions: [{ action: 'win', action_id: A('w3'), amount: 200 }] })
+    expect((await post(wr.rawBody, wr.authHeader)).statusCode).toBe(200)
+    const r = sign({
+      ...env(),
+      actions: [
+        { action: 'bet', action_id: A('b3'), amount: 1200 },
+        { action: 'rollback', action_id: A('r3'), original_action_id: A('w3') },
+      ],
+    })
+    const res = await post(r.rawBody, r.authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.json().code).toBe(100)
+  })
+
+  test('F3_pure_rollback_of_win_passes_pass1_trips_pass2', async () => {
+    await seed(1000n)
+    const wr = sign({ ...env(), actions: [{ action: 'win', action_id: A('w4'), amount: 9000 }] })
+    expect((await post(wr.rawBody, wr.authHeader)).statusCode).toBe(200)
+    const sp = sign({ ...env(), actions: [{ action: 'bet', action_id: A('s4'), amount: 9500 }] })
+    expect((await post(sp.rawBody, sp.authHeader)).statusCode).toBe(200)
+    const rb = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r4'), original_action_id: A('w4') }],
+    })
+    const res = await post(rb.rawBody, rb.authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.json().code).toBe(100)
+  })
+
+  test('F4_in_batch_rollback_credit_does_not_fund_sibling_bet', async () => {
+    await seed(100n)
+    const br = sign({ ...env(), actions: [{ action: 'bet', action_id: A('b5'), amount: 50 }] })
+    expect((await post(br.rawBody, br.authHeader)).statusCode).toBe(200)
+    const r = sign({
+      ...env(),
+      actions: [
+        { action: 'rollback', action_id: A('r5'), original_action_id: A('b5') },
+        { action: 'bet', action_id: A('b6'), amount: 120 },
+      ],
+    })
+    const res = await post(r.rawBody, r.authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.json().code).toBe(100)
+    const ctx = dbCtx()
+    try {
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(50n)
+      const b5 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('b5')))
+      expect(b5[0]?.status).toBe('applied')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('F5_pure_rollback_batch_credits_only', async () => {
+    await seed(1000n)
+    const b1 = sign({ ...env(), actions: [{ action: 'bet', action_id: A('p1'), amount: 100 }] })
+    const b2 = sign({ ...env(), actions: [{ action: 'bet', action_id: A('p2'), amount: 200 }] })
+    expect((await post(b1.rawBody, b1.authHeader)).statusCode).toBe(200)
+    expect((await post(b2.rawBody, b2.authHeader)).statusCode).toBe(200)
+    const rbk = sign({
+      ...env(),
+      actions: [
+        { action: 'rollback', action_id: A('q1'), original_action_id: A('p1') },
+        { action: 'rollback', action_id: A('q2'), original_action_id: A('p2') },
+      ],
+    })
+    const res = await post(rbk.rawBody, rbk.authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+  })
+
+  test('F6_mixed_bet_rollback_pass1_only_counts_new_bets', async () => {
+    await seed(150n)
+    const b1 = sign({ ...env(), actions: [{ action: 'bet', action_id: A('m0'), amount: 100 }] })
+    expect((await post(b1.rawBody, b1.authHeader)).statusCode).toBe(200)
+    const r = sign({
+      ...env(),
+      actions: [
+        { action: 'rollback', action_id: A('m1'), original_action_id: A('m0') },
+        { action: 'bet', action_id: A('m2'), amount: 100 },
+      ],
+    })
+    const res = await post(r.rawBody, r.authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.json().code).toBe(100)
+  })
+
+  test('F7_rollback_of_bet_credit_overflows_max_safe_returns_400_code_204', async () => {
+    const MAX = BigInt(Number.MAX_SAFE_INTEGER)
+    await seed(2n)
+    const setup = sign({ ...env(), actions: [{ action: 'bet', action_id: A('o5'), amount: 2 }] })
+    expect((await post(setup.rawBody, setup.authHeader)).statusCode).toBe(200)
+    const topUp = sign({
+      ...env(),
+      actions: [{ action: 'win', action_id: A('o6'), amount: Number(MAX) }],
+    })
+    expect((await post(topUp.rawBody, topUp.authHeader)).statusCode).toBe(200)
+    const rbk = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('o7'), original_action_id: A('o5') }],
+    })
+    const res = await post(rbk.rawBody, rbk.authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.body).toBe(
+      '{"code":204,"message":"Sum or resulting balance exceeds MAX_SAFE_INTEGER"}',
+    )
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('o7')))
+      expect(rows).toHaveLength(0)
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(MAX)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_idempotency', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `ri-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const A = (s: string) => `ee000000-0000-4000-8000-00000000${Buffer.from(s).toString('hex')}`
+
+  test('G1_rollback_replay_returns_original_tx_id_target_rolled_back_once', async () => {
+    const br = sign({ ...env(), actions: [{ action: 'bet', action_id: A('b1'), amount: 100 }] })
+    expect((await post(br.rawBody, br.authHeader)).statusCode).toBe(200)
+    const rb = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r1'), original_action_id: A('b1') }],
+    })
+    const res1 = await post(rb.rawBody, rb.authHeader)
+    expect(res1.statusCode).toBe(200)
+    expect(res1.json().balance).toBe(1000)
+    const tx = res1.json().transactions[0].tx_id
+    const res2 = await post(rb.rawBody, rb.authHeader)
+    expect(res2.statusCode).toBe(200)
+    expect(res2.json().transactions[0].tx_id).toBe(tx)
+    expect(res2.json().balance).toBe(1000)
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('r1')))
+      expect(rows).toHaveLength(1)
+      const b = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('b1')))
+      expect(b[0]?.status).toBe('rolled_back')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('G2_rollback_replay_different_original_action_id_422_code_200', async () => {
+    const br = sign({ ...env(), actions: [{ action: 'bet', action_id: A('b2'), amount: 100 }] })
+    expect((await post(br.rawBody, br.authHeader)).statusCode).toBe(200)
+    const r1 = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r2'), original_action_id: A('b2') }],
+    })
+    expect((await post(r1.rawBody, r1.authHeader)).statusCode).toBe(200)
+    const r2 = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r2'), original_action_id: A('zz') }],
+    })
+    const res = await post(r2.rawBody, r2.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.body).toBe('{"code":200,"message":"Idempotency conflict on action_id"}')
+  })
+
+  test('G3_cross_type_stored_bet_replay_rollback_422_code_200', async () => {
+    const br = sign({ ...env(), actions: [{ action: 'bet', action_id: A('x3'), amount: 100 }] })
+    expect((await post(br.rawBody, br.authHeader)).statusCode).toBe(200)
+    const rr = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('x3'), original_action_id: A('zz') }],
+    })
+    const res = await post(rr.rawBody, rr.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(200)
+  })
+
+  test('G4_cross_type_stored_rollback_replay_bet_422_code_200', async () => {
+    const rr = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('x4'), original_action_id: A('zz') }],
+    })
+    expect((await post(rr.rawBody, rr.authHeader)).statusCode).toBe(200)
+    const br = sign({ ...env(), actions: [{ action: 'bet', action_id: A('x4'), amount: 100 }] })
+    const res = await post(br.rawBody, br.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.json().code).toBe(200)
+  })
+
+  test('G5_rollback_replay_after_pre_pending_echoes_not_re_evaluates', async () => {
+    const rr = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('x5'), original_action_id: A('t5') }],
+    })
+    const r1 = await post(rr.rawBody, rr.authHeader)
+    const tx = r1.json().transactions[0].tx_id
+    const br = sign({ ...env(), actions: [{ action: 'bet', action_id: A('t5'), amount: 10 }] })
+    expect((await post(br.rawBody, br.authHeader)).statusCode).toBe(200)
+    const r2 = await post(rr.rawBody, rr.authHeader)
+    expect(r2.statusCode).toBe(200)
+    expect(r2.json().transactions[0].tx_id).toBe(tx)
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('x5')))
+      expect(rows[0]?.status).toBe('pre_rollback_pending')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_concurrency', () => {
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('H1_parallel_rollbacks_same_account_serialize', async () => {
+    const U = `rch1-${Date.now()}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+    const e = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+    for (let i = 0; i < 10; i++) {
+      const r = sign({
+        ...e,
+        actions: [
+          {
+            action: 'bet',
+            amount: 10,
+            action_id: `70000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+          },
+        ],
+      })
+      expect((await post(r.rawBody, r.authHeader)).statusCode).toBe(200)
+    }
+    const reqs = Array.from({ length: 10 }, (_, i) =>
+      sign({
+        ...e,
+        actions: [
+          {
+            action: 'rollback',
+            action_id: `71000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+            original_action_id: `70000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+          },
+        ],
+      }),
+    )
+    const responses = await Promise.all(reqs.map((r) => post(r.rawBody, r.authHeader)))
+    expect(responses.every((r) => r.statusCode === 200)).toBe(true)
+    const ctx = dbCtx()
+    try {
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(1000n)
+    } finally {
+      await ctx.pool.end()
+    }
+  }, 20000)
+
+  test('H2_cross_account_same_rollback_action_id_one_wins_one_422', async () => {
+    const X = `rch2a-${Date.now()}`
+    const Y = `rch2b-${Date.now()}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [
+        { userId: X, currency: 'USD', balance: 1000n },
+        { userId: Y, currency: 'USD', balance: 1000n },
+      ],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+    const SH = '72000000-0000-4000-8000-00000000000b'
+    const mk = (u: string) =>
+      sign({
+        user_id: u,
+        currency: 'USD',
+        game: GAME,
+        game_id: GAME_ID,
+        finished: true,
+        actions: [
+          {
+            action: 'rollback',
+            action_id: SH,
+            original_action_id: '72000000-0000-4000-8000-00000000000c',
+          },
+        ],
+      })
+    const rX = mk(X)
+    const rY = mk(Y)
+    const [resX, resY] = await Promise.all([
+      post(rX.rawBody, rX.authHeader),
+      post(rY.rawBody, rY.authHeader),
+    ])
+    expect([resX.statusCode, resY.statusCode].sort()).toEqual([200, 422])
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db.select().from(actions).where(eq(actions.actionId, SH))
+      expect(rows).toHaveLength(1)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+
+  test('H3_parallel_rollback_and_bet_same_action_id_one_wins', async () => {
+    const U = `rch3-${Date.now()}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+    const e = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+    const SH = '73000000-0000-4000-8000-00000000000a'
+    const betR = sign({ ...e, actions: [{ action: 'bet', action_id: SH, amount: 50 }] })
+    const rbR = sign({
+      ...e,
+      actions: [
+        {
+          action: 'rollback',
+          action_id: '73000000-1111-4111-8111-00000000000a',
+          original_action_id: SH,
+        },
+      ],
+    })
+    const [r1, r2] = await Promise.all([
+      post(betR.rawBody, betR.authHeader),
+      post(rbR.rawBody, rbR.authHeader),
+    ])
+    expect(r1.statusCode).toBe(200)
+    expect(r2.statusCode).toBe(200)
+    const ctx = dbCtx()
+    try {
+      const bt = await ctx.db.select().from(actions).where(eq(actions.actionId, SH))
+      expect(bt).toHaveLength(1)
+      // FOR UPDATE serialises into two consistent outcomes: bet-then-rollback
+      // (the rollback finds the committed bet and reverses it → 'rolled_back')
+      // OR rollback-then-bet (pre-rollback claims SH → bet 'noop_matched_pre_
+      // rollback'). 'applied' is never a stable end-state — a racing rollback
+      // always reverses a just-applied bet. Balance nets to 1000 either way.
+      expect(['rolled_back', 'noop_matched_pre_rollback']).toContain(bt[0]?.status)
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(1000n)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+describe('process_rollback_validation', () => {
+  const U = `rv-${Date.now()}`
+  const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+  const RID = 'aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa'
+  const OID = 'bbbbbbbb-3333-4333-8333-bbbbbbbbbbbb'
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const expect400 = async (body: object) => {
+    const { rawBody, authHeader } = sign(body)
+    expect((await post(rawBody, authHeader)).statusCode).toBe(400)
+  }
+
+  test('I1_rollback_missing_action_id_returns_400', () =>
+    expect400({ ...env, actions: [{ action: 'rollback', original_action_id: OID }] }))
+  test('I2_rollback_missing_original_action_id_returns_400', () =>
+    expect400({ ...env, actions: [{ action: 'rollback', action_id: RID }] }))
+  test('I3_rollback_with_per_action_amount_returns_400', () =>
+    expect400({
+      ...env,
+      actions: [{ action: 'rollback', action_id: RID, original_action_id: OID, amount: 1 }],
+    }))
+  test('I4_rollback_with_per_action_game_id_returns_400', () =>
+    expect400({
+      ...env,
+      actions: [{ action: 'rollback', action_id: RID, original_action_id: OID, game_id: GAME_ID }],
+    }))
+  test('I5_rollback_with_per_action_finished_returns_400', () =>
+    expect400({
+      ...env,
+      actions: [{ action: 'rollback', action_id: RID, original_action_id: OID, finished: true }],
+    }))
+  test('I6_rollback_action_id_not_uuid_returns_400', () =>
+    expect400({
+      ...env,
+      actions: [{ action: 'rollback', action_id: 'nope', original_action_id: OID }],
+    }))
+  test('I7_rollback_original_action_id_not_uuid_returns_400', () =>
+    expect400({
+      ...env,
+      actions: [{ action: 'rollback', action_id: RID, original_action_id: 'nope' }],
+    }))
+  test('I8_rollback_extra_field_returns_400', () =>
+    expect400({
+      ...env,
+      actions: [{ action: 'rollback', action_id: RID, original_action_id: OID, x: 1 }],
+    }))
+})
+
+describe('process_rollback_envelope_c4', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `rc4-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const A = (s: string) => `ff000000-0000-4000-8000-00000000${Buffer.from(s).toString('hex')}`
+
+  test('J1_all_new_rollback_rejected_201_returns_422_first_code', async () => {
+    const b = sign({ ...env(), actions: [{ action: 'bet', action_id: A('b1'), amount: 10 }] })
+    expect((await post(b.rawBody, b.authHeader)).statusCode).toBe(200)
+    const rb = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('r1'), original_action_id: A('b1') }],
+    })
+    expect((await post(rb.rawBody, rb.authHeader)).statusCode).toBe(200)
+    const rr = sign({
+      ...env(),
+      actions: [
+        { action: 'rollback', action_id: A('z1'), original_action_id: A('r1') },
+        { action: 'rollback', action_id: A('z2'), original_action_id: A('r1') },
+      ],
+    })
+    const res = await post(rr.rawBody, rr.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.body).toBe('{"code":201,"message":"Cannot roll back a rollback action"}')
+  })
+
+  test('J2_all_new_rollback_rejected_202_returns_422_first_code', async () => {
+    const bad = sign({ ...env(), actions: [{ action: 'bet', action_id: A('rj'), amount: 99999 }] })
+    expect((await post(bad.rawBody, bad.authHeader)).statusCode).toBe(400)
+    const rr2 = sign({
+      ...env(),
+      actions: [
+        { action: 'rollback', action_id: A('y4'), original_action_id: A('rj') },
+        { action: 'rollback', action_id: A('y5'), original_action_id: A('rj') },
+      ],
+    })
+    const res = await post(rr2.rawBody, rr2.authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.body).toBe(
+      '{"code":202,"message":"Original action is not in a rollback-able state"}',
+    )
+  })
+
+  test('J3_partial_success_rejected_row_has_tx_id_null', async () => {
+    const b = sign({ ...env(), actions: [{ action: 'bet', action_id: A('p1'), amount: 100 }] })
+    expect((await post(b.rawBody, b.authHeader)).statusCode).toBe(200)
+    const rb1 = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('q1'), original_action_id: A('p1') }],
+    })
+    expect((await post(rb1.rawBody, rb1.authHeader)).statusCode).toBe(200)
+    const mix = sign({
+      ...env(),
+      actions: [
+        { action: 'bet', action_id: A('p2'), amount: 50 },
+        { action: 'rollback', action_id: A('z9'), original_action_id: A('q1') },
+      ],
+    })
+    const res = await post(mix.rawBody, mix.authHeader)
+    expect(res.statusCode).toBe(200)
+    const txs = res.json().transactions
+    const applied = txs.find((t: { action_id: string }) => t.action_id === A('p2'))
+    const rejected = txs.find((t: { action_id: string }) => t.action_id === A('z9'))
+    expect(applied.tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+    expect(rejected.tx_id).toBeNull()
+  })
+})
+
+describe('process_rollback_misc', () => {
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('K1_rollback_to_unknown_user_returns_404_code_103', async () => {
+    await resetDbForTest({ databaseUrl: TEST_DB_URL, accountsToSeed: [] })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+    const r = sign({
+      user_id: `nobody-${Date.now()}`,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [
+        {
+          action: 'rollback',
+          action_id: '88000000-0000-4000-8000-00000000000a',
+          original_action_id: '88000000-1111-4111-8111-00000000000a',
+        },
+      ],
+    })
+    const res = await post(r.rawBody, r.authHeader)
+    expect(res.statusCode).toBe(404)
+    expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
+  })
+
+  test('K2_rollback_with_finished_true_is_not_gated', async () => {
+    const U = `rk2-${Date.now()}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+    const e = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID }
+    const b = sign({
+      ...e,
+      finished: true,
+      actions: [{ action: 'bet', action_id: '89000000-0000-4000-8000-00000000000a', amount: 100 }],
+    })
+    expect((await post(b.rawBody, b.authHeader)).statusCode).toBe(200)
+    const rb = sign({
+      ...e,
+      finished: true,
+      actions: [
+        {
+          action: 'rollback',
+          action_id: '89000000-1111-4111-8111-00000000000a',
+          original_action_id: '89000000-0000-4000-8000-00000000000a',
+        },
+      ],
+    })
+    const res = await post(rb.rawBody, rb.authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+  })
+})
+
+describe('process_mixed_three_type', () => {
+  let U: string
+  beforeEach(async () => {
+    U = `m3-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const A = (s: string) => `ab000000-0000-4000-8000-00000000${Buffer.from(s).toString('hex')}`
+
+  test('L1_mixed_bet_win_rollback_one_batch_applies_in_order', async () => {
+    const e = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+    const seed = sign({ ...e, actions: [{ action: 'bet', action_id: A('s1'), amount: 100 }] })
+    expect((await post(seed.rawBody, seed.authHeader)).statusCode).toBe(200)
+    const r = sign({
+      ...e,
+      actions: [
+        { action: 'bet', action_id: A('b1'), amount: 200 },
+        { action: 'win', action_id: A('w1'), amount: 50 },
+        { action: 'rollback', action_id: A('r1'), original_action_id: A('s1') },
+      ],
+    })
+    const res = await post(r.rawBody, r.authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(850)
+    const ctx = dbCtx()
+    try {
+      const s1 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('s1')))
+      expect(s1[0]?.status).toBe('rolled_back')
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})

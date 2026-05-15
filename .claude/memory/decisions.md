@@ -298,6 +298,7 @@ Industry "OK" ceiling is 500ms; we target 5× under.
 ## D25. Rollback semantics: spec-literal mirror
 
 > ⚠️ AMENDED by [[decisions#D38]] (b3-redux): persistence clause revised — rollback row stores TARGET's amount (or NULL on pre_rollback_pending) and ENVELOPE game/game_id/finished, since rollback wire shape has neither client amount nor client game_id. State table semantics unchanged.
+> ⚠️ IMPLEMENTED b5-redux — see [[decisions#D40]] for the tx_id revision (pre_rollback_pending rows get a fresh tx_id at insert) and the canonical check order.
 
 **Question:** When a `rollback` action targets a prior action, what balance delta and what state transition does the system apply, and which target states are not rollbackable?
 
@@ -329,6 +330,8 @@ The rollback action row persists with the CLIENT's stated `amount`/`game_id` for
 ---
 
 ## D26. Cross-currency / cross-user rollback: strict scope match
+
+> ⚠️ IMPLEMENTED b5-redux — closed by [[decisions#D40]] (scope check is the first state-machine branch after not-found; generic 202 message, no sub-case oracle).
 
 **Question:** `action_id` is globally unique ([[decisions#D7]]), so a rollback's target can be looked up without knowing the account. Must the request's `(user_id, currency)` match the target's?
 
@@ -389,6 +392,8 @@ If `balanceAfter < 0` → reject the ENTIRE batch with code **100**; every rollb
 
 ## D29. State transitions: single-direction, terminal rollback rows
 
+> ⚠️ IMPLEMENTED b5-redux — closed by [[decisions#D40]] (`markRolledBack` is the only transition, guarded `WHERE status='applied'`; in-batch transitions overlaid via `inBatchTargets`).
+
 **Question:** Which state transitions are legal during rollback-apply?
 
 **Decision:** `applied → rolled_back` is the ONLY transition rollback-apply performs (on the target). Rollback action rows are terminal — they never become `rolled_back` (any rollback targeting one → 201, D25). `rolled_back`, `rejected`, `pre_rollback_pending`, `noop_matched_pre_rollback` are all terminal w.r.t. further rollback (any rollback targeting one → 202, D25). There is no "undo the undo."
@@ -402,6 +407,7 @@ If `balanceAfter < 0` → reject the ENTIRE batch with code **100**; every rollb
 ## D30. Non-existent original action: pre-rollback persistence (b7 absorbed into b5)
 
 > ⚠️ AMENDED by [[decisions#D38]] (b3-redux): pre-rollback logic unchanged; pre_rollback_pending row's amount is NULL (no client amount), game/game_id/finished from envelope. Matching/noop behavior preserved.
+> ⚠️ IMPLEMENTED b5-redux — see [[decisions#D40]]: pre_rollback_pending AND noop_matched_pre_rollback rows get a fresh tx_id at insert (Q1); the noop lookup is scope-matched (Q3 OPEN-1, D26-consistent); D30.5 noop-survives-funding-fail confirmed (overflow excepted).
 
 **Question:** A rollback arrives whose `original_action_id` is not yet in the DB (reversal before settlement). What happens, and what happens when the matching bet/win later arrives?
 
@@ -433,6 +439,7 @@ If `balanceAfter < 0` → reject the ENTIRE batch with code **100**; every rollb
 ## D31. Schema for rollback action: full, lenient
 
 > ⚠️ REVISED by [[decisions#D38]] (b3-redux): rollback wire schema is `{ action: 'rollback', action_id, original_action_id }` — 3 fields only. No client `amount`, no client `game_id`. Server uses target's amount for the delta; envelope provides game/game_id/finished.
+> ⚠️ IMPLEMENTED b5-redux — see [[decisions#D40]] (Q9: 3-way `Type.Union`, proven anyOf mechanism, unchanged Ajv config).
 
 **Question:** What is the wire schema for a `rollback` action?
 
@@ -583,5 +590,39 @@ The resulting-balance guard, however, is implemented **service-side, pre-write**
 2. b3-redux test `batch_sum_overflows…code_204` asserted the old 204 message → updated to the broadened message.
 
 **Implementation:** `schemas/process.ts` (Win schema + union + finished optional), `models/action.ts` (WinAction, Action union, EnvelopeContext.finished optional, `balance_overflow` TxResult kind), `models/errors.ts` (broadened 204 message), `services/wallet.service.ts` (Pass 1 discrimination, Pass 2 win path, pre-write balance guard, classifier comment), `routes/process.route.ts` (per-type sum guard, `balance_overflow`→204). Tests: scenarios D/F (exact-bytes, inline D23 comments) + E1–E6 + 11 win validation + 6 concurrency H + finished semantics (3 + 1 inverted) + cross-type + unknown-user + 5 unit win cases.
+
+---
+
+## D40. Rollback action + pre-rollback + G1 in-batch resolution (b5-redux)
+
+Closes the rollback decision set. Scenarios G/I/J implemented; **all spec scenarios A–J ship**. Records the load-bearing revisions to the pre-reset (REFERENCE-ONLY) rollback design.
+
+**Q1 — tx_id for `pre_rollback_pending` and `noop_matched_pre_rollback`.** Both row classes get a **fresh UUID at insert** (`applyTx:true`) — REVISED from the pre-reset patterns.md "tx_id=null" assumption. Spec scenarios I and J unambiguously show non-null `tx_id`s on the wire for these rows. The classifier echoes the stored `tx_id` on replay; without insert-time assignment a replay would return a non-deterministic `tx_id` ([[decisions#D7]] violation). Zero new mechanism — `insertActions` already maps `applyTx:true → randomUUID()`. The DB column stays nullable; **only `rejected` rows (100/201/202) have `tx_id=null`** ([[decisions#D8]] cached rejection). Documented invariant, NOT a CHECK constraint — the service is the guarantor ([[bugs#BUG-8]] pattern).
+
+**Q2 — rollback state machine, canonical check order.** not-found → scope-mismatch(202) → target.type=rollback(201) → target.status≠applied(202) → apply (bet→+target.amount credit, win→−target.amount debit). Order prevents a cross-account state-enumeration oracle ([[decisions#D26]] security pattern). The state machine runs ONLY for NEW verdicts — a replayed rollback is echoed by the classifier and never re-evaluated against its (now-`rolled_back`) target.
+
+**Q3 — pre-rollback noop lookup is scope-matched (OPEN-1).** `findPendingPreRollbacksForActionIds` filters `originalActionId ∈ ids AND userId = envelope.userId AND currency = envelope.currency`. Spec-silent; chosen for [[decisions#D26]]-consistency — a stray pre-rollback in account B must not suppress a legitimate bet in account A (industry-standard wallet isolation). Test `C3_pre_rollback_cross_scope_does_not_noop_foreign_bet` locks it.
+
+**Q4 — rollback classification fuses into the Pass 2 walk (OPEN-2); single widened SELECT (OPEN-4).** bet/win classification stays a pre-pass; rollback target-resolution + state machine move INTO the in-request-order resolution walk (in-batch sibling resolution is order-dependent — a pre-pass cannot know in-batch state). Two in-loop structures: `inBatchTargets` (action_id → effective {type,amount,scope,status}; a NEW bet/win registers as applied; an applied rollback overlays its target as `rolled_back`) and `inBatchPendingClaims` (original_action_ids a same-batch pre-rollback claimed). One widened `findActionsByIds` SELECT = incoming action_ids ∪ rollback original_action_ids (serves classifier AND target resolution); one batched scope-filtered `findPendingPreRollbacksForActionIds` (serves the bet/win noop check AND the rollback D30-item-3 check). +1 SELECT vs b4-redux, batched (not N+1).
+
+**Q5b — anti-abuse (load-bearing).** Pass 1 = Σ over NEW **applied bets** only; rollback credits/debits and matched-noop bets NEVER raise the funding gate. A same-batch rollback-of-bet credit cannot fund a same-batch bet (extends the [[decisions#D21]]-amended "wins never fund bets" invariant to rollback). Pass 2 walks per-action deltas in request order; a rollback-of-win debit can trip the non-negative floor, a credit cannot.
+
+**Q6 — `baseInsert` generalized.** rollback rows: applied → persist the TARGET's amount; pre_pending/rejected → amount NULL; `original_action_id` set on every rollback row (CHECK `chk_rollback_has_original_action_id`). bet/win unchanged. CHECK-safe.
+
+**Q7 — codes 201/202 → HTTP 422.** `RollbackOfRollbackError` (201, "Cannot roll back a rollback action"); `OriginalNotRollbackableError` (202, single GENERIC message "Original action is not in a rollback-able state" for ALL sub-cases — rejected/rolled_back/pre_pending/noop_matched target + cross-scope — no sub-case oracle). Consolidated [[decisions#D5]] grid: 100→400, 103→404, 200/201/202→422, 204→400, 205→415.
+
+**Q8 — extended C4 envelope + partial-success wire signal (OPEN-3).** Precedence: classifier-mismatch/23505 (422/200) ▸ Pass1/Pass2 fail (flatten all NEW → rejected/100, no transactions) ▸ `balance_overflow` (400/204, nothing persisted) ▸ {4a partial-success/success → 200 with all rows | 4b all-NEW-rejected-201/202 (no surviving applied/pending/noop, no REPLAY non-rejected) → 422 with the FIRST rejected row's code, no transactions | 4c all-REPLAY all-rejected → cached rejection echoing the stored code}. New `rollback_rejected` `TxResult` kind carries `code: 201|202`. `partial_success` ≡ `success` on the wire. In a partial-success transactions array a rejected row is `{action_id, tx_id:null}`; per Q1 every non-rejected row has a non-null `tx_id`, so `tx_id:null` uniquely signals "rejected" — spec §2.1 has no `status` field and no partial-rollback scenario, so this is our documented design call.
+
+**D30.5 vs Q8 precedence (reconciled).** Funding/floor failure flattens every NEW verdict to `rejected`/100 **except** matched-noop rows, which persist as `noop_matched_pre_rollback` (a non-event cannot be rejected for insufficient funds — [[decisions#D30]].5, tested by `d30_5_matched_noop_persists_even_when_sibling_bet_fails_funding`). The ONLY exception to D30.5's "survives" is `balance_overflow` (204), which is a pre-write guard that persists **nothing** — parity with the b4-redux E4 test; D30.5 is scoped to funding/floor (code 100), not overflow.
+
+**Q10 — classifier identity tuple is action-type-discriminated.** rollback identity = `(userId, currency, actionType='rollback', originalActionId)` — amount EXCLUDED (server-derived from the target). bet/win identity unchanged (`amount` + `originalActionId === null`). Fixes the b3/b4-redux line `stored.amount === a.amount && stored.originalActionId === null`, which breaks for rollback two ways (undefined wire amount; non-null stored originalActionId).
+
+**Spec-literal addendum ([[decisions#D16]]/[[decisions#D23]]-class).** The spec PDF's G-Response 2 `action_id` and J-Request-1 2nd-rollback `action_id` are transcription artifacts (malformed UUIDs). The authoritative UUIDs are the well-formed ones from the requests; the acceptance tests use those (`acceptance_G/I/J`), asserting `balance` exact-bytes and `tx_id` by UUID regex (server-random — cannot pin exact bytes; identical to scenario C/E).
+
+**Alternatives rejected:** ephemeral on-response tx_id for pending/noop (breaks D7 replay determinism); pure-pre-pass rollback classification (cannot resolve in-batch siblings in request order); per-sub-case 202 messages (cross-account state oracle); a CHECK constraint for tx_id-by-status (service-guaranteed, BUG-8 discipline).
+
+**Decisions touched:** [[decisions#D25]], [[decisions#D26]], [[decisions#D29]], [[decisions#D30]], [[decisions#D31]] — banners reference D40 for the tx_id revision and (D30) the scope-match refinement.
+
+**Implementation:** `schemas/process.ts` (RollbackActionSchema + 3-way Union), `models/action.ts` (RollbackAction, Action union, `rollback_rejected` TxResult), `models/errors.ts` (201/202 + classes), `plugins/error-handler.ts` (201/202→422), `db/actions.repository.ts` (`findPendingPreRollbacksForActionIds` scope-filtered + `markRolledBack`), `services/wallet.service.ts` (Q10 classifier + fused resolution walk + state machine + Pass1/2 + envelope), `routes/process.route.ts` (3-way mapping + `rollback_rejected`/`partial_success`). Tests: A1–A3 acceptance, B1–B8 state machine, C1–C3 cross-scope, D1–D5 pre-rollback, E1–E5 G1 in-batch, F1–F7(+F1b) floor/funding, G1–G5 idempotency, H1–H3 concurrency, I1–I8 validation, J1–J3 envelope, K1–K2 account/finished, L1 mixed three-type (~54 new integration); +20 new `wallet.service.spec.ts` unit cases. 212 total tests; typecheck/lint clean; no migration (b3-redux migration already complete).
 
 **Alternatives rejected:** new code 206 BALANCE_RANGE_OVERFLOW (crisper but +1 D5-grid/README/error-handler entry; client remediation identical to 204 — surface-minimalism preferred). Route-level post-success balance check (poisons the account — see above).

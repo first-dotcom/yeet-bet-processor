@@ -11,3 +11,5 @@ schema-dump.txt
 error.txt
 .claude/settings.local.json
 docs/
+show-changes.sh
+changes.txt

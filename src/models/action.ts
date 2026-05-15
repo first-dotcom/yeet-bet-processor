@@ -21,8 +21,15 @@ export interface WinAction {
   action_id: string
 }
 
-// b4-redux: Action is bet | win. b5-redux adds RollbackAction.
-export type Action = BetAction | WinAction
+// b5-redux: rollback carries NO amount (server derives the delta from the
+// target's stored amount — D25/D31). original_action_id is the target key.
+export interface RollbackAction {
+  action: 'rollback'
+  action_id: string
+  original_action_id: string
+}
+
+export type Action = BetAction | WinAction | RollbackAction
 
 // Per-request envelope context (D38/Q2). game/game_id/finished are
 // envelope-level fields denormalized onto every action row this request writes.
@@ -61,9 +68,14 @@ export interface ActionResult {
 
 export type TxResult =
   | { kind: 'success'; balance: bigint; transactions: ActionResult[] }
-  | { kind: 'partial_success'; balance: bigint; transactions: ActionResult[] } // b5-redux
+  // partial_success: ≥1 NEW applied/pending/noop AND ≥1 NEW rejected 201/202.
+  // Wire-identical to success → HTTP 200 (Q8 4a). Rejected rows carry tx_id:null.
+  | { kind: 'partial_success'; balance: bigint; transactions: ActionResult[] }
   | { kind: 'insufficient_funds'; rejectedActions: ActionResult[] }
   | { kind: 'idempotency_conflict' }
+  // C4 row 4b / 4c: every NEW row rejected with a rollback-domain code and no
+  // surviving applied/pending/noop/replay → route throws 201|202 → HTTP 422.
+  | { kind: 'rollback_rejected'; code: 201 | 202; rejectedActions: ActionResult[] }
   // D39: resulting balance outside [0, MAX_SAFE]. Detected pre-write so nothing
   // is persisted (a post-success check would poison the account). Route maps
   // this to AmountSumOverflowError (400 / code 204).

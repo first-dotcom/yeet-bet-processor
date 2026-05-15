@@ -6,6 +6,8 @@ import {
   DuplicateActionIdError,
   IdempotencyConflictError,
   InsufficientFundsError,
+  OriginalNotRollbackableError,
+  RollbackOfRollbackError,
 } from '../models/errors.js'
 import { ProcessRequest } from '../schemas/process.js'
 import { getBalance, processActions } from '../services/wallet.service.js'
@@ -54,7 +56,13 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       const internal: Action[] = actions.map((a) =>
         a.action === 'bet'
           ? { action: 'bet' as const, amount: BigInt(a.amount), action_id: a.action_id }
-          : { action: 'win' as const, amount: BigInt(a.amount), action_id: a.action_id },
+          : a.action === 'win'
+            ? { action: 'win' as const, amount: BigInt(a.amount), action_id: a.action_id }
+            : {
+                action: 'rollback' as const,
+                action_id: a.action_id,
+                original_action_id: a.original_action_id,
+              },
       )
 
       const result = await processActions(fastify.db, {
@@ -66,6 +74,13 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       if (result.kind === 'idempotency_conflict') throw new IdempotencyConflictError()
       if (result.kind === 'insufficient_funds') {
         throw new InsufficientFundsError(result.rejectedActions)
+      }
+      // C4 row 4b/4c: every NEW row rejected with a rollback-domain code (or a
+      // cached all-rejected replay) → 422, no transactions.
+      if (result.kind === 'rollback_rejected') {
+        throw result.code === 201
+          ? new RollbackOfRollbackError()
+          : new OriginalNotRollbackableError()
       }
       // D39: the service detects a resulting balance outside the safe-integer
       // range BEFORE it writes (a pre-write guard — a post-success route check

@@ -1,11 +1,18 @@
 import { findAccount, findForUpdate, updateBalance } from '../db/accounts.repository.js'
-import { type ActionInsert, findActionsByIds, insertActions } from '../db/actions.repository.js'
+import {
+  type ActionInsert,
+  findActionsByIds,
+  findPendingPreRollbacksForActionIds,
+  insertActions,
+  markRolledBack,
+} from '../db/actions.repository.js'
 import type { Db } from '../db/client.js'
 import type {
   Action,
   ActionRecord,
   ActionResult,
   ActionStatus,
+  ActionType,
   EnvelopeContext,
   TxResult,
 } from '../models/action.js'
@@ -29,6 +36,35 @@ type Verdict =
   | { kind: 'replay'; action: Action; stored: ActionRecord }
   | { kind: 'mismatch' }
 
+// Effective target view used by the rollback state machine. Sourced from a
+// committed row OR overlaid by an earlier in-batch action/transition (Q4).
+interface TargetView {
+  actionType: ActionType
+  amount: bigint | null
+  userId: string
+  currency: string
+  status: ActionStatus
+}
+
+// b5-redux (Q2 state machine). Balance-independent — depends only on the
+// target view + pending claims, never on balance.
+type RollbackClass =
+  | { kind: 'applied'; delta: bigint; targetAmount: bigint; targetActionId: string }
+  | { kind: 'pre_pending' }
+  | { kind: 'reject'; code: 201 | 202 }
+
+// Per-NEW-action plan produced by the in-order resolution walk.
+interface NewPlan {
+  index: number
+  action: Action
+  status: ActionStatus
+  errorCode: number | null
+  applyTx: boolean
+  derivedAmount: bigint | null // rollback applied → target amount; else null
+  delta: bigint // balance contribution; 0 for replay/noop/pending/reject
+  targetActionId?: string // applied rollback → mark this row rolled_back
+}
+
 function toActionResult(row: ActionRecord): ActionResult {
   return { action_id: row.actionId, tx_id: row.txId, status: row.status }
 }
@@ -38,37 +74,79 @@ function indexByActionId(rows: ActionRecord[]): Map<string, ActionRecord> {
 }
 
 // Q4: the cross-account 23505/actions_pkey race is the ONLY in-tx failure we
-// translate. Postgres has already aborted the tx (nothing committed), so
-// atomicity is preserved for free — we just surface the spec-defined conflict.
+// translate. Postgres has already aborted the tx (nothing committed).
 function isUniqueViolationOnActionsPk(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
   const e = err as { code?: unknown; constraint?: unknown }
   return e.code === '23505' && e.constraint === 'actions_pkey'
 }
 
+// b5-redux (Q2) — canonical check order: not-found → scope(202) → type(201) →
+// status≠applied(202) → apply. Order prevents a cross-account state oracle.
+function classifyRollback(
+  originalActionId: string,
+  env: EnvelopeContext,
+  resolveTarget: (oid: string) => TargetView | undefined,
+  hasPendingClaim: (oid: string) => boolean,
+): RollbackClass {
+  const t = resolveTarget(originalActionId)
+  if (!t) {
+    if (hasPendingClaim(originalActionId)) return { kind: 'reject', code: 202 } // D30 item 3
+    return { kind: 'pre_pending' }
+  }
+  if (t.userId !== env.userId || t.currency !== env.currency) return { kind: 'reject', code: 202 }
+  if (t.actionType === 'rollback') return { kind: 'reject', code: 201 }
+  if (t.status !== 'applied') return { kind: 'reject', code: 202 }
+  // applied bet/win — amount is non-null (CHECK chk_action_amount_when_bet_win).
+  const targetAmount = t.amount as bigint
+  const delta = t.actionType === 'bet' ? targetAmount : -targetAmount
+  return { kind: 'applied', delta, targetAmount, targetActionId: originalActionId }
+}
+
 export async function processActions(db: Db, params: ProcessActionsParams): Promise<TxResult> {
   const { envelope, actions } = params
 
-  // baseInsert captures the per-request envelope; every row this request writes
-  // is denormalized with game/game_id/finished (Q2/D38).
+  // baseInsert generalized for rollback (Q6): rollback rows carry NO client
+  // amount — applied rollback persists the TARGET's amount, all other rollback
+  // rows persist NULL; original_action_id is set on rollback rows only. game/
+  // game_id/finished are envelope-level (D38).
   const baseInsert = (
-    action: Action,
-    status: ActionStatus,
-    applyTx: boolean,
-    errorCode: number | null = null,
-  ): ActionInsert => ({
-    actionId: action.action_id,
-    userId: envelope.userId,
-    currency: envelope.currency,
-    actionType: action.action,
-    amount: action.amount,
-    game: envelope.game,
-    gameId: envelope.gameId,
-    finished: envelope.finished ?? null,
-    status,
-    errorCode,
-    applyTx,
-  })
+    plan: NewPlan,
+    statusOverride?: ActionStatus,
+    errorOverride?: number | null,
+    applyTxOverride?: boolean,
+  ): ActionInsert => {
+    const a = plan.action
+    const status = statusOverride ?? plan.status
+    const isRollback = a.action === 'rollback'
+    // rollback rows carry NO client amount: applied rollback persists the
+    // TARGET's amount (plan.derivedAmount), every other rollback row persists
+    // NULL. bet/win rows persist the client amount.
+    let amount: bigint | null
+    if (!isRollback) {
+      amount = (a as { amount: bigint }).amount
+    } else if (status === 'applied') {
+      amount = plan.derivedAmount
+    } else {
+      amount = null
+    }
+    return {
+      actionId: a.action_id,
+      userId: envelope.userId,
+      currency: envelope.currency,
+      actionType: a.action,
+      amount,
+      game: envelope.game,
+      gameId: envelope.gameId,
+      finished: envelope.finished ?? null,
+      originalActionId: isRollback
+        ? (a as { original_action_id: string }).original_action_id
+        : null,
+      status,
+      errorCode: errorOverride !== undefined ? errorOverride : plan.errorCode,
+      applyTx: applyTxOverride !== undefined ? applyTxOverride : plan.applyTx,
+    }
+  }
 
   try {
     return await db.transaction(async (tx) => {
@@ -76,34 +154,43 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
       if (!account) return { kind: 'account_not_found' as const }
       const preBatchBalance = account.balance
 
-      // Classifier — one indexed SELECT over the incoming action_ids.
-      const storedRows = await findActionsByIds(
-        tx,
-        actions.map((a) => a.action_id),
-      )
-      const storedMap = indexByActionId(storedRows)
+      const rollbackOriginalIds = actions
+        .filter((a): a is Extract<Action, { action: 'rollback' }> => a.action === 'rollback')
+        .map((a) => a.original_action_id)
 
+      // Lookup A (Q4 OPEN-4): one widened SELECT — classifier rows (incoming
+      // action_ids) ∪ rollback target rows (original_action_ids).
+      const lookupAIds = [...new Set([...actions.map((a) => a.action_id), ...rollbackOriginalIds])]
+      const byActionId = indexByActionId(await findActionsByIds(tx, lookupAIds))
+
+      // Lookup B (Q3 OPEN-1): scope-filtered committed pre_rollback_pending
+      // rows whose originalActionId ∈ (bet/win action_ids ∪ rollback originals).
+      const betWinIncomingIds = actions
+        .filter((a) => a.action === 'bet' || a.action === 'win')
+        .map((a) => a.action_id)
+      const pendingRows = await findPendingPreRollbacksForActionIds(
+        tx,
+        [...new Set([...betWinIncomingIds, ...rollbackOriginalIds])],
+        envelope.userId,
+        envelope.currency,
+      )
+      const committedPendingOriginalIds = new Set(
+        pendingRows.map((r) => r.originalActionId).filter((x): x is string => x !== null),
+      )
+
+      // Pre-pass classifier (Q10 action-type-discriminated identity tuple).
       const verdicts: Verdict[] = actions.map((a) => {
-        const stored = storedMap.get(a.action_id)
+        const stored = byActionId.get(a.action_id)
         if (!stored) return { kind: 'new', action: a }
-        // Payload-identity tuple (D38/Q4): user_id, currency, action_type,
-        // amount, original_action_id. Envelope fields (game/game_id/finished)
-        // are audit metadata, excluded. bet AND win have no original_action_id,
-        // so `=== null` is correct for b4-redux. b5-redux MUST generalize this
-        // to `=== (a.action === 'rollback' ? a.original_action_id : null)` once
-        // rollback (which carries original_action_id) lands. `actionType ===
-        // a.action` already rejects a cross-type replay (stored bet, replay
-        // win) as a mismatch.
         const idMatches =
           stored.userId === envelope.userId &&
           stored.currency === envelope.currency &&
           stored.actionType === a.action &&
-          stored.amount === a.amount &&
-          stored.originalActionId === null
+          (a.action === 'rollback'
+            ? stored.originalActionId === a.original_action_id
+            : stored.amount === a.amount && stored.originalActionId === null)
         return idMatches ? { kind: 'replay', action: a, stored } : { kind: 'mismatch' }
       })
-
-      // Any PAYLOAD_MISMATCH → whole batch aborts, nothing persisted.
       if (verdicts.some((v) => v.kind === 'mismatch')) {
         return { kind: 'idempotency_conflict' as const }
       }
@@ -111,84 +198,216 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
       const replays = verdicts.filter(
         (v): v is Extract<Verdict, { kind: 'replay' }> => v.kind === 'replay',
       )
-      const news = verdicts.filter((v): v is Extract<Verdict, { kind: 'new' }> => v.kind === 'new')
+      const newVerdicts = verdicts
+        .map((v, i) => ({ v, i }))
+        .filter((x): x is { v: Extract<Verdict, { kind: 'new' }>; i: number } => x.v.kind === 'new')
 
-      // C4 row 4: all-REPLAY and every stored row 'rejected' → return the
-      // cached rejection (D8). For b3-redux the only rejection is code 100.
+      // Maps a cached/first rejected errorCode to the matching TxResult kind.
+      const rejectionResult = (code: number | null, rejectedActions: ActionResult[]): TxResult => {
+        if (
+          code === ErrorCode.ROLLBACK_OF_ROLLBACK ||
+          code === ErrorCode.ORIGINAL_NOT_ROLLBACKABLE
+        ) {
+          return { kind: 'rollback_rejected', code: code as 201 | 202, rejectedActions }
+        }
+        return { kind: 'insufficient_funds', rejectedActions }
+      }
+
+      // C4 row 4c: all-REPLAY and every stored row 'rejected' → cached
+      // rejection echoing the original code (100 or 201/202).
       if (
-        news.length === 0 &&
+        newVerdicts.length === 0 &&
         replays.length === verdicts.length &&
         replays.every((v) => v.stored.status === 'rejected')
       ) {
-        return {
-          kind: 'insufficient_funds' as const,
-          rejectedActions: replays.map((v) => toActionResult(v.stored)),
+        return rejectionResult(
+          replays[0]?.stored.errorCode ?? ErrorCode.INSUFFICIENT_FUNDS,
+          replays.map((v) => toActionResult(v.stored)),
+        )
+      }
+
+      // ───── Resolution walk (in request order, balance-INDEPENDENT) ─────
+      const inBatchTargets = new Map<string, TargetView>()
+      const inBatchPendingClaims = new Set<string>()
+      const resolveTarget = (oid: string): TargetView | undefined => {
+        const overlaid = inBatchTargets.get(oid)
+        if (overlaid) return overlaid
+        const c = byActionId.get(oid)
+        return c
+          ? {
+              actionType: c.actionType,
+              amount: c.amount,
+              userId: c.userId,
+              currency: c.currency,
+              status: c.status,
+            }
+          : undefined
+      }
+      const hasPendingClaim = (oid: string): boolean =>
+        committedPendingOriginalIds.has(oid) || inBatchPendingClaims.has(oid)
+
+      const plans: NewPlan[] = []
+      for (const { v, i } of newVerdicts) {
+        const a = v.action
+        if (a.action === 'bet' || a.action === 'win') {
+          const matched = hasPendingClaim(a.action_id)
+          if (matched) {
+            plans.push({
+              index: i,
+              action: a,
+              status: 'noop_matched_pre_rollback',
+              errorCode: null,
+              applyTx: true, // Q1
+              derivedAmount: null,
+              delta: 0n,
+            })
+          } else {
+            const delta = a.action === 'bet' ? -a.amount : a.amount
+            plans.push({
+              index: i,
+              action: a,
+              status: 'applied',
+              errorCode: null,
+              applyTx: true,
+              derivedAmount: null,
+              delta,
+            })
+            inBatchTargets.set(a.action_id, {
+              actionType: a.action,
+              amount: a.amount,
+              userId: envelope.userId,
+              currency: envelope.currency,
+              status: 'applied',
+            })
+          }
+        } else {
+          const cls = classifyRollback(
+            a.original_action_id,
+            envelope,
+            resolveTarget,
+            hasPendingClaim,
+          )
+          if (cls.kind === 'applied') {
+            // Snapshot the target view BEFORE overlaying the transition (E5).
+            const tv = resolveTarget(cls.targetActionId)
+            if (tv) inBatchTargets.set(cls.targetActionId, { ...tv, status: 'rolled_back' })
+            plans.push({
+              index: i,
+              action: a,
+              status: 'applied',
+              errorCode: null,
+              applyTx: true,
+              derivedAmount: cls.targetAmount,
+              delta: cls.delta,
+              targetActionId: cls.targetActionId,
+            })
+          } else if (cls.kind === 'pre_pending') {
+            inBatchPendingClaims.add(a.original_action_id)
+            plans.push({
+              index: i,
+              action: a,
+              status: 'pre_rollback_pending',
+              errorCode: null,
+              applyTx: true, // Q1
+              derivedAmount: null,
+              delta: 0n,
+            })
+          } else {
+            plans.push({
+              index: i,
+              action: a,
+              status: 'rejected',
+              errorCode: cls.code,
+              applyTx: false, // D8 — rejected rows have no tx_id
+              derivedAmount: null,
+              delta: 0n,
+            })
+          }
         }
       }
 
-      // PASS 1 — funding gate. Σ amount over NEW *bets* vs preBatchBalance.
-      // Wins contribute 0 (a settlement credit never extends wager capacity —
-      // D21 amended / Q5 Option E, the load-bearing anti-abuse line). Replays
-      // contribute 0 (their original debit is already in the balance).
-      const totalBet = news.reduce(
-        (sum, v) => (v.action.action === 'bet' ? sum + v.action.amount : sum),
+      // Pass 1 — funding gate. Σ amount over NEW *applied bets* only (Q5b).
+      // noop bets, replay bets, wins, rollbacks all contribute 0.
+      const totalBet = plans.reduce(
+        (s, p) =>
+          p.action.action === 'bet' && p.status === 'applied'
+            ? s + (p.action as { amount: bigint }).amount
+            : s,
         0n,
       )
 
+      // rejectAllNew: flatten NEW → rejected/100, EXCEPT D30.5 matched-noop
+      // rows which persist as noop_matched_pre_rollback (a non-event cannot be
+      // rejected for insufficient funds).
       const rejectAllNew = async (): Promise<TxResult> => {
         const rows = await insertActions(
           tx,
-          news.map((v) => baseInsert(v.action, 'rejected', false, ErrorCode.INSUFFICIENT_FUNDS)),
+          plans.map((p) =>
+            p.status === 'noop_matched_pre_rollback'
+              ? baseInsert(p)
+              : baseInsert(p, 'rejected', ErrorCode.INSUFFICIENT_FUNDS, false),
+          ),
         )
-        return { kind: 'insufficient_funds' as const, rejectedActions: rows.map(toActionResult) }
+        return {
+          kind: 'insufficient_funds' as const,
+          rejectedActions: rows.filter((r) => r.status === 'rejected').map(toActionResult),
+        }
       }
 
       if (totalBet > preBatchBalance) return rejectAllNew()
 
-      // PASS 2 — in request order, atomic, non-negative running floor. bet
-      // debits, win credits; a credit can never trip the floor (only bets push
-      // running below 0). Explicit per-type branch (no bare `else`) so b5-redux
-      // rollback can't silently fall into the win-credit path.
+      // Pass 2 — in request order, non-negative running floor. Rollback-of-win
+      // debits can trip it; rollback-of-bet credits cannot.
       let running = preBatchBalance
-      let pass2Failed = false
-      for (const v of verdicts) {
-        if (v.kind !== 'new') continue // replays contribute 0
-        if (v.action.action === 'bet') running -= v.action.amount
-        else if (v.action.action === 'win') running += v.action.amount
-        if (running < 0n) {
-          pass2Failed = true
-          break
-        }
+      const planByIndex = new Map(plans.map((p) => [p.index, p]))
+      for (let i = 0; i < verdicts.length; i++) {
+        const p = planByIndex.get(i)
+        if (!p) continue // replay → 0
+        running += p.delta
+        if (running < 0n) return rejectAllNew()
       }
-      if (pass2Failed) return rejectAllNew()
 
-      // D39: resulting-balance range guard — BEFORE any write. A balance outside
-      // [0, MAX_SAFE] can't be rendered by the BigInt reply serializer (it would
-      // throw an uncaught RangeError → 500). Checking here (pre-write) means a
-      // pathological batch persists NOTHING and never poisons the account; the
-      // route maps this kind to a deterministic 400 / code 204. (running < 0n is
-      // already impossible here — Pass 1/2 guarantee it.)
+      // D39 balance-range guard — BEFORE any write. Now reachable via a
+      // rollback-of-bet credit. Nothing persisted (parity with E4).
       if (running > MAX_SAFE) return { kind: 'balance_overflow' as const }
 
-      // Persist NEW rows only; echo REPLAY rows verbatim.
+      // Persist NEW rows in request order; THEN flip targets rolled_back (so a
+      // same-batch sibling bet exists as 'applied' before the WHERE-guarded
+      // transition runs).
+      const orderedPlans = [...plans].sort((x, y) => x.index - y.index)
       const insertedRows =
-        news.length > 0
+        orderedPlans.length > 0
           ? await insertActions(
               tx,
-              news.map((v) => baseInsert(v.action, 'applied', true)),
+              orderedPlans.map((p) => baseInsert(p)),
             )
           : []
+      const targetIds = orderedPlans
+        .map((p) => p.targetActionId)
+        .filter((x): x is string => x !== undefined)
+      if (targetIds.length > 0) await markRolledBack(tx, targetIds) // BUG-8 guard
       if (running !== preBatchBalance) {
         await updateBalance(tx, envelope.userId, envelope.currency, running)
       }
 
-      const insertedMap = indexByActionId(insertedRows)
+      const anyNewNonRejected = plans.some((p) => p.status !== 'rejected')
+      const anyNewRejected = plans.some((p) => p.status === 'rejected')
+      const anyReplayNonRejected = replays.some((v) => v.stored.status !== 'rejected')
 
+      // C4 row 4b: every NEW row rejected (201/202), nothing else surviving →
+      // route throws the FIRST rejected row's code (request order).
+      if (!anyNewNonRejected && !anyReplayNonRejected && anyNewRejected) {
+        const first = orderedPlans.find((p) => p.status === 'rejected')
+        return rejectionResult(
+          first?.errorCode ?? ErrorCode.ORIGINAL_NOT_ROLLBACKABLE,
+          insertedRows.filter((r) => r.status === 'rejected').map(toActionResult),
+        )
+      }
+
+      const insertedMap = indexByActionId(insertedRows)
       const transactions = verdicts.map((v) => {
         if (v.kind === 'replay') return toActionResult(v.stored)
         if (v.kind === 'mismatch') {
-          // Unreachable: any mismatch returns idempotency_conflict above. The
-          // guard keeps the verdict union exhaustive for the type checker.
           throw new Error('internal: mismatch verdict survived the conflict guard')
         }
         const inserted = insertedMap.get(v.action.action_id)
@@ -196,7 +415,13 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         return toActionResult(inserted)
       })
 
-      return { kind: 'success' as const, balance: running, transactions }
+      // partial_success ≡ success on the wire (Q8 4a); rejected rows already
+      // carry tx_id:null (applyTx:false) — the implicit OPEN-3 signal.
+      return {
+        kind: anyNewRejected ? ('partial_success' as const) : ('success' as const),
+        balance: running,
+        transactions,
+      }
     })
   } catch (err) {
     if (isUniqueViolationOnActionsPk(err)) return { kind: 'idempotency_conflict' as const }

@@ -34,12 +34,25 @@ export const WinActionSchema = Type.Object(
 )
 export type WinActionInput = Static<typeof WinActionSchema>
 
-// b4-redux: 2-way disjoint union (proven mechanism — b3-redux ships a working
-// Type.Union envelope under the same Ajv config: removeAdditional:false,
-// coerceTypes:false, allErrors:false). Branches are disjoint by the `action`
-// literal; each is additionalProperties:false so an unknown action type or any
-// extra field matches no branch → 400. b5-redux adds RollbackActionSchema.
-export const ActionSchema = Type.Union([BetActionSchema, WinActionSchema])
+// b5-redux: rollback wire shape is 3 fields ONLY (D31 REVISED / D38). No
+// amount (server derives the delta from the target), no game_id, no finished
+// (envelope-level only). additionalProperties:false makes any extra field 400.
+export const RollbackActionSchema = Type.Object(
+  {
+    action: Type.Literal('rollback'),
+    action_id: Uuid,
+    original_action_id: Uuid,
+  },
+  { additionalProperties: false },
+)
+export type RollbackActionInput = Static<typeof RollbackActionSchema>
+
+// b5-redux: 3-way disjoint union (D32 — proven anyOf mechanism, unchanged Ajv
+// config removeAdditional:false/coerceTypes:false/allErrors:false). Branches are
+// disjoint by the `action` literal; each is additionalProperties:false so an
+// unknown action type OR any extra/foreign field matches no branch → 400. No
+// Ajv discriminator/oneOf needed.
+export const ActionSchema = Type.Union([BetActionSchema, WinActionSchema, RollbackActionSchema])
 export type ActionInput = Static<typeof ActionSchema>
 
 // Two disjoint envelope arms (proven Union pattern, D32/D38):

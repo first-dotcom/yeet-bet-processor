@@ -4,9 +4,10 @@ export const ErrorCode = Object.freeze({
   INSUFFICIENT_FUNDS: 100,
   ACCOUNT_NOT_FOUND: 103,
   IDEMPOTENCY_CONFLICT: 200,
-  // 201 ROLLBACK_OF_ROLLBACK and 202 ORIGINAL_NOT_ROLLBACKABLE are reserved for
-  // b5-redux. 203 MIXED_BATCH_TYPES is RETIRED (Q5 Option E permits mixed
-  // batches — see decisions.md D38).
+  // b5-redux (D40): rollback-of-rollback and original-not-rollbackable.
+  ROLLBACK_OF_ROLLBACK: 201,
+  ORIGINAL_NOT_ROLLBACKABLE: 202,
+  // 203 MIXED_BATCH_TYPES is RETIRED (Q5 Option E permits mixed batches — D38).
   AMOUNT_SUM_OVERFLOW: 204,
   UNSUPPORTED_MEDIA_TYPE: 205,
 } as const)
@@ -68,5 +69,24 @@ export class UnsupportedMediaTypeError extends DomainError {
   constructor() {
     super(ErrorCode.UNSUPPORTED_MEDIA_TYPE, 'Unsupported Media Type')
     this.name = 'UnsupportedMediaTypeError'
+  }
+}
+
+// b5-redux (D25/D40): the rollback target is itself a rollback row. Terminal —
+// "no undo the undo" (D29).
+export class RollbackOfRollbackError extends DomainError {
+  constructor() {
+    super(ErrorCode.ROLLBACK_OF_ROLLBACK, 'Cannot roll back a rollback action')
+    this.name = 'RollbackOfRollbackError'
+  }
+}
+
+// b5-redux (D25/D26/D40): single GENERIC message for ALL 202 sub-cases
+// (rejected / rolled_back / pre_rollback_pending / noop_matched target +
+// cross-scope). No state-enumeration oracle across accounts.
+export class OriginalNotRollbackableError extends DomainError {
+  constructor() {
+    super(ErrorCode.ORIGINAL_NOT_ROLLBACKABLE, 'Original action is not in a rollback-able state')
+    this.name = 'OriginalNotRollbackableError'
   }
 }
