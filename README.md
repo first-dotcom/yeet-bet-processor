@@ -2,24 +2,87 @@
 
 Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, wins, and rollbacks (with pre-rollback persistence and in-batch G1 target resolution), cross-request idempotency, and balance lookups under HMAC-SHA256 authentication (**b5-redux** current — all spec scenarios A–J implemented). Separate endpoints serve RTP (return-to-player) reports.
 
-## Quick start
+## Quick start (Docker — recommended)
 
-Prerequisites: Node 22+, Docker.
+Prerequisites: Docker (Node not required for this path).
 
-\`\`\`bash
-cp .env.example .env
-npm install
-docker compose up -d              # Postgres on host port 5433
-npm run db:migrate                # apply schema
-npm run seed                      # acceptance test account
-npm run dev                       # API on port 3000
-\`\`\`
+```bash
+cp .env.example .env                       # optionally edit HMAC_SECRET
+docker compose up -d                       # db + db_test + migrate (one-shot) + app
+docker compose run --rm app npm run seed   # 10k users + acceptance account
+```
+
+`docker compose up -d` starts Postgres (host port 5433) and the ephemeral
+test DB (host 5434), runs the one-shot `migrate` service (`drizzle-kit
+migrate`, exits 0), then starts `app` once the DB is healthy and the schema
+is applied. `docker compose ps` shows `app` as `healthy` once its `/health`
+healthcheck passes.
 
 Verify:
 
-\`\`\`bash
-curl localhost:3000/health
-\`\`\`
+```bash
+curl http://localhost:3000/health          # -> {"status":"ok"}
+```
+
+Signed balance lookup (HMAC-SHA256 over the exact body bytes, secret `test`):
+
+```bash
+BODY='{"user_id":"seed-user-1","currency":"USD"}'
+SIG=$(node -e "process.stdout.write(require('crypto').createHmac('sha256','test').update(process.argv[1]).digest('hex'))" "$BODY")
+curl -s -X POST http://localhost:3000/aggregator/takehome/process \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: HMAC-SHA256 $SIG" \
+  --data-binary "$BODY"                     # -> {"balance":1000000}
+```
+
+`--data-binary` matters — the HMAC covers the exact bytes; `-d` would alter
+whitespace and the signature would not match. With no local Node, sign and
+send from inside the container instead:
+`docker compose exec app node -e "..."`.
+
+## Quick start (local dev)
+
+Prerequisites: Node 22+, Docker.
+
+```bash
+cp .env.example .env
+docker compose up -d db db_test    # just the databases
+npm install
+npm run db:migrate                 # schema -> dev DB (localhost:5433)
+npm run db:migrate:test            # schema -> test DB (localhost:5434)
+npm run seed                       # 10k users + acceptance account
+npm run dev                        # API on port 3000 (watch mode)
+```
+
+The host shell reaches the dev DB at `localhost:5433`; inside the compose
+network the app reaches it at `db:5432` — see
+[Environment variables](#environment-variables).
+
+## Run tests
+
+Tests run locally (not in a container) against the dedicated, ephemeral
+`db_test` service that ships in the same compose file (host port 5434, tmpfs
+storage). Node 22+ required.
+
+```bash
+docker compose up -d db_test       # ephemeral test DB on localhost:5434
+npm run db:migrate:test            # apply schema to the test DB
+npm test                           # vitest — 212 tests
+```
+
+Test isolation rationale (dedicated container, tmpfs, `DATABASE_URL_TEST`
+resolved exclusively) is in `.claude/memory/patterns.md`.
+
+## Run game runner
+
+The RTP game runner ships in **phase f** (`npm run runner` is a placeholder
+until then). See `.claude/memory/decisions.md#D19` for the methodology.
+
+## Run RTP reports
+
+The RTP report endpoints (`POST /reports/rtp/users`, `POST
+/reports/rtp/casino`) ship in **phase e**. Scale strategy is tracked in
+`.claude/memory/decisions.md#D37`.
 
 ## Architecture
 
@@ -50,9 +113,9 @@ HMAC-SHA256 over raw request body bytes.
 
 Header format:
 
-\`\`\`
+```
 Authorization: HMAC-SHA256 <64-char-lowercase-hex>
-\`\`\`
+```
 
 The signature is computed over the EXACT bytes of the body — whitespace matters. Example from spec §3:
 
@@ -130,6 +193,30 @@ response, which would deviate from spec §2.1's documented shape.
 | I | Pre-rollback noops a later matching bet | ✅ b5-redux |
 | J | Two pre-rollbacks noop a later bet + win | ✅ b5-redux |
 
+## Environment variables
+
+`cp .env.example .env` then optionally edit `HMAC_SECRET`. Compose reads
+`.env` for `${VAR}` substitution. **The app container's `DATABASE_URL` is set
+by `docker-compose.yml` to `db:5432` and never read from `.env`** — the
+host-vs-container split below is deliberate.
+
+| Var | Default | Purpose | Scope |
+|---|---|---|---|
+| `NODE_ENV` | required (`config.ts` rejects if unset) | runtime mode (`development`/`production`/`test`) | both; compose `app` sets `production` |
+| `PORT` | required | server listen port; host port mapping is `${PORT:-3000}:3000` | both; container listens on 3000 |
+| `DATABASE_URL` | required | Postgres DSN | **host:** `postgres://yeet:yeet@localhost:5433/yeet` · **container:** `postgres://yeet:yeet@db:5432/yeet` (compose-set) |
+| `DATABASE_URL_TEST` | required for `npm test` / `db:migrate:test` | test Postgres DSN; **not** read by `config.ts` | **host only:** `postgres://yeet:yeet@localhost:5434/yeet_test` |
+| `HMAC_SECRET` | required (compose default `test`) | HMAC-SHA256 signing secret | both; override for any non-trivial deployment |
+| `LOG_LEVEL` | `info` (code default) | Pino level (`fatal`…`trace`) | both |
+| `DATABASE_POOL_MAX` | `20` (code default) | pg pool max connections | both |
+| `DATABASE_POOL_MIN` | `2` (code default) | pg pool min connections | both |
+| `REQUEST_BODY_LIMIT_BYTES` | `65536` (code default) | max request body size | both |
+
+`NODE_ENV`, `PORT`, `DATABASE_URL`, `HMAC_SECRET` are hard-required —
+`config.ts` fails fast if any is unset. The rest have code defaults.
+`DATABASE_URL_TEST` is consumed only by the test setup and
+`scripts/migrate-test.ts`.
+
 ## Assumptions
 
 > **Rollback semantics (b5-redux, `decisions.md#D40`):** a rollback mirrors the target
@@ -161,6 +248,8 @@ response, which would deviate from spec §2.1's documented shape.
 - `rounds` in RTP counts only game_ids with at least one applied (surviving) bet — math-consistency rationale in `.claude/memory/decisions.md#D6`.
 - **Spec gaps — scenarios D and F arithmetic:** the spec documents final balances that do not balance against the documented seed (74322001) under the documented operations. The math-correct values (74322151 for D, 74322601 for F) are asserted; the spec values appear to be transcription errors (`.claude/memory/decisions.md#D23`).
 - **`finished` semantics:** accepted as an optional envelope-level field (spec scenarios D/F/G/H omit it). The wallet persists the value on every action row but applies **no semantic logic** — actions are processed regardless of whether a round has been marked finished. The wallet trusts the provider's action sequence; round-state gating is the provider's concern, not the aggregator's. "A HINT, not a STATE" (`.claude/memory/decisions.md#D39`).
+- **`HMAC_SECRET` defaults to `test`** in `docker-compose.yml` (the spec §3 example secret) so `docker compose up` is zero-config for a reviewer. Override it (shell/`.env`) for any non-trivial deployment — it is the entire trust boundary.
+- **Seed defaults:** `npm run seed` creates `SEED_USERS` (default `10000`) accounts `seed-user-{1..N}` in `USD` at `SEED_BALANCE` (default `1000000`), plus the acceptance account `8|USDT|USD`/`USD`/`74322001` (always upserted first). Idempotent (`ON CONFLICT DO NOTHING`); `--fresh` truncates `actions` + `accounts` before seeding. Fixed balance ⇒ deterministic, no RNG.
 
 ## Limitations
 
@@ -181,18 +270,28 @@ Targets:
 - ≥ 3000 req/s single instance
 - p99 < 200ms for RTP reports
 
-Methodology: autocannon, 30s warmup + 60s measure, 100 connections.
-
-Run: `npm run benchmark`. Baselines in `.claude/memory/benchmarks.md`.
-
-## RTP runner
-
-Simulates traffic targeting ~95% RTP within ±1% tolerance.
-
-Run: `npm run runner`.
+Methodology: autocannon, 30s warmup + 60s measure, 100 connections. Benchmark
+harness ships in **phase f** (`npm run benchmark` is a placeholder until
+then); baselines will land in `.claude/memory/benchmarks.md`.
 
 ## Production roadmap
 
+Phase c ships a **Bundle 1** image: a single-stage `node:22-alpine` that
+keeps devDependencies so the one image serves the API (`node dist/server.js`),
+the migration (`drizzle-kit migrate`), and the seed tooling (`tsx`). The
+trade-off is image size vs. operational simplicity for a reviewer who also
+runs tests/runner/benchmark.
+
+- **Bundle 2 — multi-stage prod-minimal image.** A builder stage + a
+  `--omit=dev` runtime stage (smaller, no dev tooling). Deferred because it
+  requires a compiled migrate/seed entrypoint (the `scripts/` dir is excluded
+  from `tsc`) and the programmatic `drizzle-orm` migrator instead of the
+  `drizzle-kit` CLI. The `dotenv`-as-devDependency latent crash that blocked
+  it has already been fixed in phase c (moved to `dependencies`).
+- TLS termination, reverse proxy, and secrets management — out of scope for a
+  take-home; expected to live at the deployment/infra layer.
+- Security audit (lock-timeout, property tests) → **phase d**.
+- Benchmark methodology + RTP scale tuning → **phase f** / **phase e**.
 - Per-tenant HMAC secrets with rotation
 - Mutation testing (Stryker)
 - OpenTelemetry tracing + Prometheus metrics
@@ -204,7 +303,7 @@ Run: `npm run runner`.
 
 ## Development
 
-\`\`\`bash
+```bash
 npm run dev           # watch mode
 npm run typecheck     # TypeScript only
 npm run lint          # Biome check
@@ -213,7 +312,7 @@ npm test              # Vitest
 npm run build         # to dist/
 npm run db:generate   # generate migration from schema changes
 npm run db:migrate    # apply migrations
-\`\`\`
+```
 
 ## License
 

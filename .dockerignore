@@ -1,14 +1,26 @@
+# Build context exclusions. Note what is deliberately KEPT in context:
+# src/ scripts/ drizzle/ drizzle.config.ts tsconfig.json package*.json
+# (Bundle 1 needs all of them: tsc build, tsx seed, drizzle-kit migrate).
 node_modules
 dist
 .env
 .env.local
+.env.*.local
 .git
 .gitignore
+.github
 coverage
 test
+docs
 *.md
 !README.md
 benchmark-results.txt
 test-results.txt
 error.txt
+changes.txt
+show-changes.sh
 .claude/
+.vscode
+.idea
+.DS_Store
+*.log

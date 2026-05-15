@@ -57,7 +57,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 ## Memory — read before implementing
 
-- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D40; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship). READ FIRST.
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D41; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship; D41 = Docker + seed tooling, phase c — closes D15). READ FIRST.
 - `.claude/memory/patterns.md` — code patterns to follow.
 - `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
 - `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
@@ -77,8 +77,8 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - [ ] Cross-round exploit documented as known gap with failing test
 - [ ] RTP excludes rolled-back from sums; rolled-back tracked separately
 - [ ] T8: rounds = unique game_ids with ≥1 surviving applied bet
-- [ ] Docker Compose boots clean (phase C)
-- [ ] Seed script creates accounts
+- [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE; next: phase E (RTP).**
+- [x] Seed script creates accounts — `scripts/seed.ts`: 10k `seed-user-{i}` USD @ 1,000,000 + acceptance account; idempotent + `--fresh` (phase C)
 - [ ] RTP runner ~95%, ±1% tolerance
 - [ ] Performance: p99 < 100ms process, ≥ 3000 req/s
 - [ ] Security: HMAC constant-time, no secret in logs, parameterized SQL, no negative balance under load

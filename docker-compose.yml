@@ -31,5 +31,45 @@ services:
       timeout: 5s
       retries: 5
 
+  # One-shot migration (phase c Q3). Runs drizzle-kit migrate against the dev
+  # DB, then exits 0. `app` waits on this via service_completed_successfully so
+  # the schema is guaranteed present before the server accepts traffic. A
+  # non-zero exit (migration failure) keeps `app` from starting — fail loud.
+  migrate:
+    build: .
+    command: ["npm", "run", "db:migrate"]
+    environment:
+      # Container-side URL — service name `db`, container port 5432 (NOT the
+      # host 5433 mapping). Host-vs-container split documented in README.
+      DATABASE_URL: postgres://yeet:yeet@db:5432/yeet
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      disable: true   # one-shot; the Dockerfile HEALTHCHECK is irrelevant here
+    restart: "no"
+
+  app:
+    build: .
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgres://yeet:yeet@db:5432/yeet
+      # Defaults make `docker compose up` zero-config for a reviewer. The spec
+      # §3 example secret is `test`; override via shell/.env for any real use.
+      HMAC_SECRET: ${HMAC_SECRET:-test}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      # Host port configurable via PORT; container always listens on 3000.
+      - "${PORT:-3000}:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    # Healthcheck is defined in the Dockerfile (node fetch on /health); it
+    # surfaces in `docker compose ps` without redefining it here.
+
 volumes:
   pgdata:
