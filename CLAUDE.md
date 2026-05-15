@@ -57,7 +57,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 ## Memory — read before implementing
 
-- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D38; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33). READ FIRST.
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D39; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality, revises D38 Open #2). READ FIRST.
 - `.claude/memory/patterns.md` — code patterns to follow.
 - `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
 - `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
@@ -65,7 +65,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 ## Requirements checklist
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
-- [~] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK (b3–b5.1 soft-reset to b2). balance lookup b2 ✓; **b3-redux = bet + envelope wire shape + cross-request idempotency (current)**; win b4-redux; rollback+pre-rollback b5-redux. b6 eliminated (idempotency folded into b3-redux). See [[decisions#D38]].
+- [~] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK (b3–b5.1 soft-reset to b2). balance lookup b2 ✓; bet + envelope + cross-request idempotency b3-redux ✓; **win + balance-range guard + `finished` optional = b4-redux (current)**; rollback+pre-rollback b5-redux. b6 eliminated. See [[decisions#D38]], [[decisions#D39]].
 - [ ] POST /reports/rtp/users — per-user RTP
 - [ ] POST /reports/rtp/casino — casino-wide RTP
 - [x] GET /health — unauthenticated
@@ -87,7 +87,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 **File suffixes:** `.route.ts` (HTTP), `.service.ts` (logic), `.repository.ts` (SQL), `.spec.ts` (tests)
 
-**Action types (redux track):** bet + cross-request idempotency = **b3-redux (current)** · win = b4-redux · rollback + pre-rollback + in-batch target resolution (G1) = b5-redux. Mixed bet+win+rollback batches permitted (D27 retired, Q5 Option E); code 203 retired. b6 eliminated — idempotency ships in b3-redux (scenario H is a bet replay).
+**Action types (redux track):** bet + cross-request idempotency = b3-redux ✓ · win + balance-range guard + `finished` optional = **b4-redux (current)** · rollback + pre-rollback + in-batch target resolution (G1) = b5-redux. Mixed bet+win+rollback batches permitted (D27 retired, Q5 Option E); code 203 retired; 204 reused for sum/balance overflow (D39). b6 eliminated — idempotency ships in b3-redux (scenario H is a bet replay).
 
 **Action status enum:** `applied | rejected | rolled_back | pre_rollback_pending | noop_matched_pre_rollback`
 

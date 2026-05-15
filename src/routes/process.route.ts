@@ -21,7 +21,8 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
 
       // No `actions` key ⇒ balance lookup (envelope fields tolerated+ignored).
       // The schema's two disjoint arms guarantee: a request with `actions` but
-      // missing game/game_id/finished matches neither arm → 400 before here.
+      // missing game/game_id matches neither arm → 400 before here (finished is
+      // optional per D39).
       if (!('actions' in body)) {
         const balance = await getBalance(fastify.db, body.user_id, body.currency)
         return { balance }
@@ -40,17 +41,21 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
         }
       }
 
-      // D34: per-action amounts are ≤ MAX_SAFE_INTEGER (Ajv), but their SUM can
-      // exceed it. Guard before BigInt math reaches the service.
+      // D34/D39: per-action amounts are ≤ MAX_SAFE_INTEGER (Ajv), but a per-type
+      // SUM can exceed it. Guard per-type before BigInt math reaches the service.
       let totalBet = 0n
-      for (const a of actions) totalBet += BigInt(a.amount)
-      if (totalBet > MAX_SAFE) throw new AmountSumOverflowError()
+      let totalWin = 0n
+      for (const a of actions) {
+        if (a.action === 'bet') totalBet += BigInt(a.amount)
+        else if (a.action === 'win') totalWin += BigInt(a.amount)
+      }
+      if (totalBet > MAX_SAFE || totalWin > MAX_SAFE) throw new AmountSumOverflowError()
 
-      const internal: Action[] = actions.map((a) => ({
-        action: 'bet',
-        amount: BigInt(a.amount),
-        action_id: a.action_id,
-      }))
+      const internal: Action[] = actions.map((a) =>
+        a.action === 'bet'
+          ? { action: 'bet' as const, amount: BigInt(a.amount), action_id: a.action_id }
+          : { action: 'win' as const, amount: BigInt(a.amount), action_id: a.action_id },
+      )
 
       const result = await processActions(fastify.db, {
         envelope: { userId: user_id, currency, game, gameId: game_id, finished },
@@ -62,6 +67,11 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       if (result.kind === 'insufficient_funds') {
         throw new InsufficientFundsError(result.rejectedActions)
       }
+      // D39: the service detects a resulting balance outside the safe-integer
+      // range BEFORE it writes (a pre-write guard — a post-success route check
+      // would persist an unrenderable balance and poison the account). It
+      // signals via this kind; nothing was persisted. → deterministic 400/204.
+      if (result.kind === 'balance_overflow') throw new AmountSumOverflowError()
 
       // success | partial_success → 200 with the spec wire shape. Field order
       // game_id → transactions → balance is locked (exact-bytes test). balance

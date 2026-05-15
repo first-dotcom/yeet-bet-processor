@@ -1,6 +1,6 @@
 # Yeet Bet Processor
 
-Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, cross-request idempotency, and balance lookups under HMAC-SHA256 authentication (**b3-redux** current; wins = b4-redux, rollbacks + pre-rollback = b5-redux). Separate endpoints serve RTP (return-to-player) reports.
+Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, wins, cross-request idempotency, and balance lookups under HMAC-SHA256 authentication (**b4-redux** current; rollbacks + pre-rollback = b5-redux). Separate endpoints serve RTP (return-to-player) reports.
 
 ## Quick start
 
@@ -71,7 +71,9 @@ Implementation:
 ## Wire shape
 
 `game`, `game_id`, and `finished` are **envelope-level** (per request), not per-action. A
-request with `actions` requires all three; a request with no `actions` is a balance lookup
+request with `actions` requires `game` and `game_id`. `finished` is optional
+envelope-level audit metadata (see `.claude/memory/decisions.md#D39`); when absent, the row
+persists `null` and processing is unchanged. A request with no `actions` is a balance lookup
 (`{ user_id, currency }` → `{ balance }`). `game_id` is an **opaque string** (reused across
 requests — not a UUID); `action_id` / `original_action_id` are UUIDs. A bet action is exactly
 `{ action: "bet", action_id, amount }`. Success response: `{ game_id, transactions: [{
@@ -90,7 +92,7 @@ Domain errors return a `{ code, message }` body:
 | 100 | Insufficient funds (also returned for a replay of a cached rejection) | 400 |
 | 103 | Account not found (unknown user_id / currency) | 404 |
 | 200 | Idempotency conflict — replayed `action_id` with a different payload, or a within-request duplicate `action_id` | 422 |
-| 204 | Sum of action amounts exceeds `MAX_SAFE_INTEGER` | 400 |
+| 204 | Sum of action amounts OR resulting balance exceeds `MAX_SAFE_INTEGER` (route-layer sum guard + service-side pre-write balance-range guard per D39) | 400 |
 | 205 | Unsupported media type (non-JSON content-type) | 415 |
 
 Codes **201 / 202** (rollback errors) are reserved for b5-redux and not yet active. Code
@@ -104,8 +106,8 @@ HTTP-level:
 
 ## Acceptance scenarios
 
-b3-redux implements and tests scenarios **A, B, C, E, H**. D/F (win) arrive in b4-redux;
-G/I/J (rollback / pre-rollback) in b5-redux. Scenario K is omitted (spec typo — not defined).
+b4-redux implements and tests scenarios **A, B, C, D, E, F, H**. G/I/J (rollback /
+pre-rollback) arrive in b5-redux. Scenario K is omitted (spec typo — not defined).
 
 | Scenario | Behavior | Status |
 |---|---|---|
@@ -114,8 +116,8 @@ G/I/J (rollback / pre-rollback) in b5-redux. Scenario K is omitted (spec typo �
 | C | Single bet decreases balance | ✅ b3-redux |
 | E | Bet > balance → code 100 | ✅ b3-redux |
 | H | Replay returns original tx_id (idempotency) | ✅ b3-redux |
-| D | Bet + win in one call | ⏳ b4-redux |
-| F | Bet then win, separate calls | ⏳ b4-redux |
+| D | Bet + win in one call | ✅ b4-redux |
+| F | Bet then win, separate calls | ✅ b4-redux |
 | G | Bet then rollback restores balance | ⏳ b5-redux |
 | I | Pre-rollback noops a later matching bet | ⏳ b5-redux |
 | J | Two pre-rollbacks noop a later bet + win | ⏳ b5-redux |
@@ -130,11 +132,13 @@ G/I/J (rollback / pre-rollback) in b5-redux. Scenario K is omitted (spec typo �
 - Unknown `user_id` → reject with code 103 (industry standard: PAM registers players, aggregator never auto-creates).
 - `user_id` is treated as opaque string (the pipe-separated metadata in the spec example is not parsed).
 - Composite key `(user_id, currency)` on accounts; players may hold multiple currencies.
-- Money stored as BIGINT (Postgres) / BigInt (TS); precision-safe; serialized as JSON strings.
+- Money stored as BIGINT (Postgres) / BigInt (TS); precision-safe; serialized as JSON numbers via the `bigintReplacer` in `src/lib/bigint-json.ts` — out-of-range values throw `RangeError` (defensive).
 - Idempotency cache covers BOTH accepted and rejected actions (Stripe pattern). Replays of rejections return the original rejection rather than re-evaluating.
 - Pre-rollbacks have no TTL — they wait indefinitely for a matching original.
 - Single global HMAC secret (multi-tenancy is a production extension).
 - `rounds` in RTP counts only game_ids with at least one applied (surviving) bet — math-consistency rationale in `.claude/memory/decisions.md#D6`.
+- **Spec gaps — scenarios D and F arithmetic:** the spec documents final balances that do not balance against the documented seed (74322001) under the documented operations. The math-correct values (74322151 for D, 74322601 for F) are asserted; the spec values appear to be transcription errors (`.claude/memory/decisions.md#D23`).
+- **`finished` semantics:** accepted as an optional envelope-level field (spec scenarios D/F/G/H omit it). The wallet persists the value on every action row but applies **no semantic logic** — actions are processed regardless of whether a round has been marked finished. The wallet trusts the provider's action sequence; round-state gating is the provider's concern, not the aggregator's. "A HINT, not a STATE" (`.claude/memory/decisions.md#D39`).
 
 ## Limitations
 

@@ -11,6 +11,8 @@ import type {
 } from '../models/action.js'
 import { AccountNotFoundError, ErrorCode } from '../models/errors.js'
 
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER)
+
 export async function getBalance(db: Db, userId: string, currency: string): Promise<bigint> {
   const account = await findAccount(db, userId, currency)
   if (!account) throw new AccountNotFoundError()
@@ -62,7 +64,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
     amount: action.amount,
     game: envelope.game,
     gameId: envelope.gameId,
-    finished: envelope.finished,
+    finished: envelope.finished ?? null,
     status,
     errorCode,
     applyTx,
@@ -86,7 +88,12 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         if (!stored) return { kind: 'new', action: a }
         // Payload-identity tuple (D38/Q4): user_id, currency, action_type,
         // amount, original_action_id. Envelope fields (game/game_id/finished)
-        // are audit metadata, excluded. bet has no original_action_id → null.
+        // are audit metadata, excluded. bet AND win have no original_action_id,
+        // so `=== null` is correct for b4-redux. b5-redux MUST generalize this
+        // to `=== (a.action === 'rollback' ? a.original_action_id : null)` once
+        // rollback (which carries original_action_id) lands. `actionType ===
+        // a.action` already rejects a cross-type replay (stored bet, replay
+        // win) as a mismatch.
         const idMatches =
           stored.userId === envelope.userId &&
           stored.currency === envelope.currency &&
@@ -119,10 +126,14 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         }
       }
 
-      // PASS 1 — funding gate. Σ amount over NEW bets vs preBatchBalance.
-      // Replays contribute 0 (their original debit is already in the balance).
-      // (b3-redux: every NEW action is a bet; b4/b5-redux refine this sum.)
-      const totalBet = news.reduce((sum, v) => sum + v.action.amount, 0n)
+      // PASS 1 — funding gate. Σ amount over NEW *bets* vs preBatchBalance.
+      // Wins contribute 0 (a settlement credit never extends wager capacity —
+      // D21 amended / Q5 Option E, the load-bearing anti-abuse line). Replays
+      // contribute 0 (their original debit is already in the balance).
+      const totalBet = news.reduce(
+        (sum, v) => (v.action.action === 'bet' ? sum + v.action.amount : sum),
+        0n,
+      )
 
       const rejectAllNew = async (): Promise<TxResult> => {
         const rows = await insertActions(
@@ -134,20 +145,30 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
 
       if (totalBet > preBatchBalance) return rejectAllNew()
 
-      // PASS 2 — in request order, atomic, non-negative running floor. In
-      // b3-redux (bets only) Pass 1 already guarantees running ≥ 0; the floor
-      // is structurally required for b4/b5-redux mixed-batch composition.
+      // PASS 2 — in request order, atomic, non-negative running floor. bet
+      // debits, win credits; a credit can never trip the floor (only bets push
+      // running below 0). Explicit per-type branch (no bare `else`) so b5-redux
+      // rollback can't silently fall into the win-credit path.
       let running = preBatchBalance
       let pass2Failed = false
       for (const v of verdicts) {
         if (v.kind !== 'new') continue // replays contribute 0
-        running -= v.action.amount
+        if (v.action.action === 'bet') running -= v.action.amount
+        else if (v.action.action === 'win') running += v.action.amount
         if (running < 0n) {
           pass2Failed = true
           break
         }
       }
       if (pass2Failed) return rejectAllNew()
+
+      // D39: resulting-balance range guard — BEFORE any write. A balance outside
+      // [0, MAX_SAFE] can't be rendered by the BigInt reply serializer (it would
+      // throw an uncaught RangeError → 500). Checking here (pre-write) means a
+      // pathological batch persists NOTHING and never poisons the account; the
+      // route maps this kind to a deterministic 400 / code 204. (running < 0n is
+      // already impossible here — Pass 1/2 guarantee it.)
+      if (running > MAX_SAFE) return { kind: 'balance_overflow' as const }
 
       // Persist NEW rows only; echo REPLAY rows verbatim.
       const insertedRows =

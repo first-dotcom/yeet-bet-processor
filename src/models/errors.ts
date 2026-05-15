@@ -54,9 +54,12 @@ export class IdempotencyConflictError extends DomainError {
   }
 }
 
+// D39: covers BOTH the route-layer per-type sum guard AND the post-success
+// resulting-balance range guard (a balance outside [MIN_SAFE, MAX_SAFE] would
+// make the BigInt reply serializer throw an uncaught RangeError → 500).
 export class AmountSumOverflowError extends DomainError {
   constructor() {
-    super(ErrorCode.AMOUNT_SUM_OVERFLOW, 'Sum of action amounts exceeds MAX_SAFE_INTEGER')
+    super(ErrorCode.AMOUNT_SUM_OVERFLOW, 'Sum or resulting balance exceeds MAX_SAFE_INTEGER')
     this.name = 'AmountSumOverflowError'
   }
 }

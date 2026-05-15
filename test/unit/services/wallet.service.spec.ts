@@ -265,3 +265,72 @@ describe('wallet_service_failure_paths', () => {
     ).rejects.toThrow('other')
   })
 })
+
+const win = (actionId: string, amount: bigint) => ({
+  action: 'win' as const,
+  amount,
+  action_id: actionId,
+})
+
+describe('wallet_service_win', () => {
+  test('win_credits_balance', async () => {
+    const res = await processActions(fakeDb, { envelope: env, actions: [win('w1', 100n)] })
+    expect(res.kind).toBe('success')
+    if (res.kind !== 'success') return
+    expect(res.balance).toBe(1100n) // 1000 + 100
+  })
+
+  test('pass_1_excludes_win_from_funding_gate', async () => {
+    vi.mocked(accountsRepo.findForUpdate).mockResolvedValue({
+      userId: 'u',
+      currency: 'USD',
+      balance: 50n,
+    })
+    // Σ NEW bets = 100 > 50 → reject; the win's 1000 credit does NOT raise the
+    // gate (D21 amended — wins never extend wager capacity).
+    const res = await processActions(fakeDb, {
+      envelope: env,
+      actions: [bet('b1', 100n), win('w1', 1000n)],
+    })
+    expect(res.kind).toBe('insufficient_funds')
+    expect(accountsRepo.updateBalance).not.toHaveBeenCalled()
+  })
+
+  test('pass_2_win_credits_before_later_bet', async () => {
+    vi.mocked(accountsRepo.findForUpdate).mockResolvedValue({
+      userId: 'u',
+      currency: 'USD',
+      balance: 100n,
+    })
+    // Pass1 Σbet=100 ≤ 100 ✓; Pass2: win→150, bet→50.
+    const res = await processActions(fakeDb, {
+      envelope: env,
+      actions: [win('w1', 50n), bet('b1', 100n)],
+    })
+    expect(res.kind).toBe('success')
+    if (res.kind !== 'success') return
+    expect(res.balance).toBe(50n)
+  })
+
+  test('balance_overflow_returns_kind_and_writes_nothing', async () => {
+    vi.mocked(accountsRepo.findForUpdate).mockResolvedValue({
+      userId: 'u',
+      currency: 'USD',
+      balance: BigInt(Number.MAX_SAFE_INTEGER),
+    })
+    const res = await processActions(fakeDb, { envelope: env, actions: [win('w1', 1n)] })
+    expect(res.kind).toBe('balance_overflow')
+    // Pre-write guard — apply path never inserted/updated.
+    expect(actionsRepo.insertActions).not.toHaveBeenCalled()
+    expect(accountsRepo.updateBalance).not.toHaveBeenCalled()
+  })
+
+  test('cross_type_stored_bet_replay_win_is_mismatch', async () => {
+    vi.mocked(actionsRepo.findActionsByIds).mockResolvedValue([
+      storedBet({ actionId: 'x1', actionType: 'bet', amount: 100n }),
+    ])
+    const res = await processActions(fakeDb, { envelope: env, actions: [win('x1', 100n)] })
+    expect(res.kind).toBe('idempotency_conflict')
+    expect(actionsRepo.insertActions).not.toHaveBeenCalled()
+  })
+})
