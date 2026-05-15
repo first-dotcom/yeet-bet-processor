@@ -49,7 +49,13 @@ interface TargetView {
 // b5-redux (Q2 state machine). Balance-independent — depends only on the
 // target view + pending claims, never on balance.
 type RollbackClass =
-  | { kind: 'applied'; delta: bigint; targetAmount: bigint; targetActionId: string }
+  | {
+      kind: 'applied'
+      delta: bigint
+      targetAmount: bigint
+      targetActionId: string
+      targetView: TargetView
+    }
   | { kind: 'pre_pending' }
   | { kind: 'reject'; code: 201 | 202 }
 
@@ -64,6 +70,21 @@ interface NewPlan {
   delta: bigint // balance contribution; 0 for replay/noop/pending/reject
   targetActionId?: string // applied rollback → mark this row rolled_back
 }
+
+// Internal tx-callback outcome. Every terminal TxResult kind passes straight
+// through; the `committed` intermediate carries the persisted state to the
+// post-commit transactions builder. Splitting it this way keeps the
+// transactions-array assertions OUTSIDE the tx (patterns.md
+// "only-23505-throws-in-tx") — a post-commit throw can no longer roll back the
+// audit/rejection rows, so D8 idempotency-replay history is preserved.
+interface TxCommitted {
+  kind: 'committed'
+  balance: bigint
+  anyNewRejected: boolean
+  verdicts: Verdict[]
+  insertedRows: ActionRecord[]
+}
+type TxOutcome = TxResult | TxCommitted
 
 function toActionResult(row: ActionRecord): ActionResult {
   return { action_id: row.actionId, tx_id: row.txId, status: row.status }
@@ -100,7 +121,7 @@ function classifyRollback(
   // applied bet/win — amount is non-null (CHECK chk_action_amount_when_bet_win).
   const targetAmount = t.amount as bigint
   const delta = t.actionType === 'bet' ? targetAmount : -targetAmount
-  return { kind: 'applied', delta, targetAmount, targetActionId: originalActionId }
+  return { kind: 'applied', delta, targetAmount, targetActionId: originalActionId, targetView: t }
 }
 
 export async function processActions(db: Db, params: ProcessActionsParams): Promise<TxResult> {
@@ -148,8 +169,9 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
     }
   }
 
+  let outcome: TxOutcome
   try {
-    return await db.transaction(async (tx) => {
+    outcome = await db.transaction(async (tx): Promise<TxOutcome> => {
       const account = await findForUpdate(tx, envelope.userId, envelope.currency)
       if (!account) return { kind: 'account_not_found' as const }
       const preBatchBalance = account.balance
@@ -203,7 +225,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         .filter((x): x is { v: Extract<Verdict, { kind: 'new' }>; i: number } => x.v.kind === 'new')
 
       // Maps a cached/first rejected errorCode to the matching TxResult kind.
-      const rejectionResult = (code: number | null, rejectedActions: ActionResult[]): TxResult => {
+      const rejectionResult = (code: number, rejectedActions: ActionResult[]): TxResult => {
         if (
           code === ErrorCode.ROLLBACK_OF_ROLLBACK ||
           code === ErrorCode.ORIGINAL_NOT_ROLLBACKABLE
@@ -214,7 +236,10 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
       }
 
       // C4 row 4c: all-REPLAY and every stored row 'rejected' → cached
-      // rejection echoing the original code (100 or 201/202).
+      // rejection echoing the original code (100 or 201/202). The
+      // `replays.length === verdicts.length` clause is implied by
+      // `newVerdicts.length === 0` here (the mismatch guard above already
+      // returned, so verdicts = news ∪ replays) — kept explicit/defensive.
       if (
         newVerdicts.length === 0 &&
         replays.length === verdicts.length &&
@@ -288,9 +313,13 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
             hasPendingClaim,
           )
           if (cls.kind === 'applied') {
-            // Snapshot the target view BEFORE overlaying the transition (E5).
-            const tv = resolveTarget(cls.targetActionId)
-            if (tv) inBatchTargets.set(cls.targetActionId, { ...tv, status: 'rolled_back' })
+            // classifyRollback already resolved + snapshotted the target;
+            // reuse it. No second resolve, no dead guard — targetView is
+            // non-null by construction on the applied branch (E5 snapshot).
+            inBatchTargets.set(cls.targetActionId, {
+              ...cls.targetView,
+              status: 'rolled_back',
+            })
             plans.push({
               index: i,
               action: a,
@@ -373,7 +402,9 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
 
       // Persist NEW rows in request order; THEN flip targets rolled_back (so a
       // same-batch sibling bet exists as 'applied' before the WHERE-guarded
-      // transition runs).
+      // transition runs). `plans` is already index-ascending (built from
+      // newVerdicts = verdicts.map((v,i)=>...).filter(...)); the sort is
+      // defensive — it preserves the invariant if that build site ever moves.
       const orderedPlans = [...plans].sort((x, y) => x.index - y.index)
       const insertedRows =
         orderedPlans.length > 0
@@ -404,27 +435,48 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         )
       }
 
-      const insertedMap = indexByActionId(insertedRows)
-      const transactions = verdicts.map((v) => {
-        if (v.kind === 'replay') return toActionResult(v.stored)
-        if (v.kind === 'mismatch') {
-          throw new Error('internal: mismatch verdict survived the conflict guard')
-        }
-        const inserted = insertedMap.get(v.action.action_id)
-        if (!inserted) throw new Error('internal: NEW action missing from inserted set')
-        return toActionResult(inserted)
-      })
-
-      // partial_success ≡ success on the wire (Q8 4a); rejected rows already
-      // carry tx_id:null (applyTx:false) — the implicit OPEN-3 signal.
+      // Hand the persisted state to the post-commit builder. The
+      // transactions-array construction (with its internal-invariant
+      // assertions) runs OUTSIDE the tx so a defensive throw cannot roll back
+      // the audit/rejection rows already inserted above (patterns.md
+      // "only-23505-throws-in-tx"; preserves D8 idempotency-replay history).
       return {
-        kind: anyNewRejected ? ('partial_success' as const) : ('success' as const),
+        kind: 'committed' as const,
         balance: running,
-        transactions,
+        anyNewRejected,
+        verdicts,
+        insertedRows,
       }
     })
   } catch (err) {
     if (isUniqueViolationOnActionsPk(err)) return { kind: 'idempotency_conflict' as const }
     throw err
+  }
+
+  if (outcome.kind !== 'committed') return outcome
+
+  // Post-commit (tx already durably committed): build the response
+  // transactions in request order. A throw here surfaces as a 500 WITHOUT
+  // rolling back the committed rows — the assertions flag a real internal bug
+  // while keeping idempotency-replay history intact (D8).
+  const insertedMap = indexByActionId(outcome.insertedRows)
+  const transactions = outcome.verdicts.map((v) => {
+    if (v.kind === 'replay') return toActionResult(v.stored)
+    if (v.kind !== 'new') {
+      // Unreachable: mismatch verdicts are short-circuited inside the tx by
+      // the conflict guard before persistence. Narrowed by elimination.
+      throw new Error('internal: non-new/replay verdict reached post-commit map')
+    }
+    const inserted = insertedMap.get(v.action.action_id)
+    if (!inserted) throw new Error('internal: NEW action missing from inserted set')
+    return toActionResult(inserted)
+  })
+
+  // partial_success ≡ success on the wire (Q8 4a); rejected rows already carry
+  // tx_id:null (applyTx:false) — the implicit OPEN-3 signal.
+  return {
+    kind: outcome.anyNewRejected ? ('partial_success' as const) : ('success' as const),
+    balance: outcome.balance,
+    transactions,
   }
 }
