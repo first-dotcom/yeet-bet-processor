@@ -21,6 +21,9 @@ const EnvSchema = Type.Object({
   ]),
   DATABASE_POOL_MAX: Type.Integer({ minimum: 1, maximum: 200 }),
   DATABASE_POOL_MIN: Type.Integer({ minimum: 0 }),
+  // audit-1 FIX 3: bound pool-exhaustion waits and stuck queries (D19).
+  DATABASE_CONNECTION_TIMEOUT_MS: Type.Integer({ minimum: 1 }),
+  DATABASE_STATEMENT_TIMEOUT_MS: Type.Integer({ minimum: 1 }),
   REQUEST_BODY_LIMIT_BYTES: Type.Integer({ minimum: 1024 }),
 })
 
@@ -43,6 +46,8 @@ function loadConfig(): Config {
     LOG_LEVEL: process.env.LOG_LEVEL ?? 'info',
     DATABASE_POOL_MAX: Number(process.env.DATABASE_POOL_MAX ?? 20),
     DATABASE_POOL_MIN: Number(process.env.DATABASE_POOL_MIN ?? 2),
+    DATABASE_CONNECTION_TIMEOUT_MS: Number(process.env.DATABASE_CONNECTION_TIMEOUT_MS ?? 5000),
+    DATABASE_STATEMENT_TIMEOUT_MS: Number(process.env.DATABASE_STATEMENT_TIMEOUT_MS ?? 5000),
     REQUEST_BODY_LIMIT_BYTES: Number(process.env.REQUEST_BODY_LIMIT_BYTES ?? 65536),
   }
   if (!Check.Check(raw)) {

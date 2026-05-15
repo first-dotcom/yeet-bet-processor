@@ -53,15 +53,32 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       }
       if (totalBet > MAX_SAFE || totalWin > MAX_SAFE) throw new AmountSumOverflowError()
 
+      // FIX 1 (audit-1, CRITICAL): the Uuid wire schema accepts uppercase hex
+      // (RFC 4122 §3 mandates receivers accept it), but Postgres canonicalizes
+      // the `uuid` type to lowercase. The service keys its in-memory classifier
+      // maps (byActionId / inBatchTargets / insertedMap / pending claims) by the
+      // raw client string, so un-normalized casing → lookup miss → HTTP 500 and
+      // silent rollback mis-resolution (uppercase original_action_id targeting a
+      // stored lowercase action recorded as pre_rollback_pending). Normalize
+      // here, the single wire→internal chokepoint, so every downstream lookup,
+      // comparison, and stored row uses the same canonical lowercase form.
       const internal: Action[] = actions.map((a) =>
         a.action === 'bet'
-          ? { action: 'bet' as const, amount: BigInt(a.amount), action_id: a.action_id }
+          ? {
+              action: 'bet' as const,
+              amount: BigInt(a.amount),
+              action_id: a.action_id.toLowerCase(),
+            }
           : a.action === 'win'
-            ? { action: 'win' as const, amount: BigInt(a.amount), action_id: a.action_id }
+            ? {
+                action: 'win' as const,
+                amount: BigInt(a.amount),
+                action_id: a.action_id.toLowerCase(),
+              }
             : {
                 action: 'rollback' as const,
-                action_id: a.action_id,
-                original_action_id: a.original_action_id,
+                action_id: a.action_id.toLowerCase(),
+                original_action_id: a.original_action_id.toLowerCase(),
               },
       )
 

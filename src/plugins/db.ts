@@ -7,6 +7,8 @@ export interface DbPluginOptions {
   databaseUrl: string
   poolMax?: number
   poolMin?: number
+  poolConnectionTimeoutMs?: number
+  poolStatementTimeoutMs?: number
 }
 
 declare module 'fastify' {
@@ -21,6 +23,12 @@ const dbPlugin: FastifyPluginAsync<DbPluginOptions> = async (fastify, opts) => {
     connectionString: opts.databaseUrl,
     ...(opts.poolMax !== undefined ? { max: opts.poolMax } : {}),
     ...(opts.poolMin !== undefined ? { min: opts.poolMin } : {}),
+    ...(opts.poolConnectionTimeoutMs !== undefined
+      ? { connectionTimeoutMillis: opts.poolConnectionTimeoutMs }
+      : {}),
+    ...(opts.poolStatementTimeoutMs !== undefined
+      ? { statementTimeoutMs: opts.poolStatementTimeoutMs }
+      : {}),
   })
   await pool.query('SELECT 1')
   fastify.decorate('db', db)

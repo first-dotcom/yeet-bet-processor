@@ -14,6 +14,8 @@ export interface BuildAppDbOptions {
   databaseUrl: string
   poolMax?: number
   poolMin?: number
+  poolConnectionTimeoutMs?: number
+  poolStatementTimeoutMs?: number
 }
 
 export interface BuildAppOptions {
@@ -56,6 +58,12 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
       databaseUrl: opts.db.databaseUrl,
       ...(opts.db.poolMax !== undefined ? { poolMax: opts.db.poolMax } : {}),
       ...(opts.db.poolMin !== undefined ? { poolMin: opts.db.poolMin } : {}),
+      ...(opts.db.poolConnectionTimeoutMs !== undefined
+        ? { poolConnectionTimeoutMs: opts.db.poolConnectionTimeoutMs }
+        : {}),
+      ...(opts.db.poolStatementTimeoutMs !== undefined
+        ? { poolStatementTimeoutMs: opts.db.poolStatementTimeoutMs }
+        : {}),
     })
   }
   await app.register(hmacPlugin, { secret: opts.secret })
@@ -85,6 +93,8 @@ if (isEntrypoint()) {
         databaseUrl: config.DATABASE_URL,
         poolMax: config.DATABASE_POOL_MAX,
         poolMin: config.DATABASE_POOL_MIN,
+        poolConnectionTimeoutMs: config.DATABASE_CONNECTION_TIMEOUT_MS,
+        poolStatementTimeoutMs: config.DATABASE_STATEMENT_TIMEOUT_MS,
       },
       logger: { level: config.LOG_LEVEL },
       bodyLimit: config.REQUEST_BODY_LIMIT_BYTES,

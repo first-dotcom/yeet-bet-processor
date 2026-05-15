@@ -1,6 +1,8 @@
+import { sql } from 'drizzle-orm'
 import {
   bigint,
   boolean,
+  check,
   foreignKey,
   index,
   pgEnum,
@@ -69,5 +71,20 @@ export const actions = pgTable(
     // RTP query prep (D6/D37): COUNT(DISTINCT game_id) WHERE bet AND applied
     // in a created_at window.
     index('actions_action_type_status_created_idx').on(t.actionType, t.status, t.createdAt),
+    // CHECK constraints (audit-1 FIX 4): declared here so schema.ts is the
+    // single source of truth and future `drizzle-kit generate` runs do not
+    // silently drop them. The first two predicates match 0000_initial.sql
+    // byte-for-byte (they are ALREADY deployed by 0000 — the 0001 migration
+    // adds ONLY chk_amount_non_negative). chk_amount_non_negative is the
+    // wallet ledger-integrity invariant: no negative amount ever persisted.
+    check(
+      'chk_action_amount_when_bet_win',
+      sql`"action_type" = 'rollback' OR "amount" IS NOT NULL`,
+    ),
+    check(
+      'chk_rollback_has_original_action_id',
+      sql`"action_type" <> 'rollback' OR "original_action_id" IS NOT NULL`,
+    ),
+    check('chk_amount_non_negative', sql`"amount" IS NULL OR "amount" >= 0`),
   ],
 )
