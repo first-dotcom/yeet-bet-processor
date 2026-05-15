@@ -10,3 +10,4 @@ test-results.txt
 schema-dump.txt
 error.txt
 .claude/settings.local.json
+docs/

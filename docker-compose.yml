@@ -13,5 +13,23 @@ services:
       timeout: 5s
       retries: 5
 
+  # Dedicated test Postgres — never shared with dev/prod. tmpfs storage = ephemeral
+  # (faster, impossible to leak between runs). Tests resolve DATABASE_URL_TEST
+  # exclusively; see test/setup.ts and patterns.md → "Test database isolation".
+  db_test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: yeet
+      POSTGRES_PASSWORD: yeet
+      POSTGRES_DB: yeet_test
+    ports: ["5434:5432"]
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U yeet -d yeet_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
 volumes:
   pgdata:

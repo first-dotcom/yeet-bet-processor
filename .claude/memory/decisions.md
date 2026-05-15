@@ -172,6 +172,8 @@ Rolled-back-only rounds remain traceable via `rolled_back_bet_total` and `rolled
 
 ## D18. Test coverage strategy
 
+> ⚠️ AMENDED post-soft-reset: fast-check property tests not implemented in b3-redux scope. Decision deferred to phase d (security audit) or phase f (benchmark) — whichever surfaces a property-shaped invariant first. The "60 named tests" intent is currently satisfied by example-based coverage (100 tests at b3-redux completion). NOT silently dropped; explicitly rescheduled.
+
 **Decision:** Property-based (fast-check) + adversarial matrix, ~60 named tests. Mutation testing (Stryker) DROPPED.
 
 **Rationale for drop:** User unfamiliar with Stryker; risk of misconfiguration → false confidence; not spec-required. Listed in README "Production roadmap."
@@ -189,3 +191,377 @@ Rolled-back-only rounds remain traceable via `rolled_back_bet_total` and `rolled
 Methodology: autocannon, 30s warmup + 60s measure, 100 connections.
 
 Industry "OK" ceiling is 500ms; we target 5× under.
+
+---
+
+## D20. Within-request duplicate action_id
+
+**Question:** What happens when a single request's `actions` array contains two entries with the same `action_id`?
+
+**Decision:** Reject at the route layer (before the service) with `DuplicateActionIdError` — HTTP 422, body `{ code: 200, message: "Duplicate action_id in request" }`.
+
+**Rationale:** `action_id` is the idempotency key (D7). A request with duplicates inside itself is semantically in the same class as cross-request idempotency conflicts (b6 will catch those). Same error code (200, IDEMPOTENCY_CONFLICT) and same HTTP status (422).
+
+**Alternative rejected:** Let the DB PK violation propagate — produces 5xx, which signals "transient server issue" to clients. The actual cause is a client bug (sending duplicate keys), which deserves a deterministic 4xx.
+
+**Implementation location:** route layer (src/routes/process.route.ts), not service. Service is designed for atomic batches of distinct actions; keeping dedupe at the boundary preserves the service contract.
+
+---
+
+## D21. Multi-action batch failure contract: per-batch atomic (all-or-nothing)
+
+> ⚠️ AMENDED by [[decisions#D38]] (b3-redux): core preserved; "bets-first funding" survives verbatim as Pass 1. The all-or-nothing atomicity and bets-funded-by-pre-batch-balance invariants are unchanged; only the framing changed (Pass 1 pre-pass to an in-order Pass 2 with running-balance floor).
+
+**Question:** A request mixes bets and wins. The sum of bets exceeds the current balance, but the wins in the same batch would make the net delta positive. Does the batch apply, or reject?
+
+**Decision:** Per-batch atomic, with a **bets-first funding rule**. Wins in the same batch do NOT fund the bets.
+- Compute `totalBet = sum of bet amounts`, `totalWin = sum of win amounts`.
+- Rejection check: `totalBet > currentBalance` → reject the ENTIRE batch (bets AND wins), persist every action with `status='rejected'`, `error_code=100`, balance unchanged.
+- Otherwise apply every action: persist all with `status='applied'` + `tx_id`, and update balance to `currentBalance - totalBet + totalWin`.
+- No half-applied state ever exists.
+
+**Rationale:**
+- Spec §2.1 mandates "actions in a single request are processed atomically." Atomic = all-or-nothing for persistence: either every row gets `status='applied'` + balance change, or every row gets `status='rejected'` + no balance change.
+- Bets must be funded by the **current** balance, not by future settlement credits arriving in the same envelope. Allowing wins to fund bets would let a client construct a winning batch their balance can't afford by stuffing in unrelated wins — a real aggregator never permits that. Wins in a mixed batch represent settlements of OTHER prior wagers; they cannot retroactively pay for new wagers in the same batch.
+- Half-applied batches create reconciliation nightmares for the upstream wallet: which subset did we apply? Industry standard (Hub88, EveryMatrix) treats the request as the unit of atomicity.
+- Rejected rows still persist for audit + future idempotency (D8). The audit row guarantees client replays return the same rejection.
+
+**Worked example:** balance=50, `[bet 100, win 300]`. Net delta is +250 but `totalBet (100) > balance (50)` → batch REJECTED. Both rows persisted as `rejected`, balance stays 50.
+
+**Worked example:** balance=50, `[bet 25, win 300]`. `totalBet (25) ≤ balance (50)` → batch APPLIED. Both rows `applied`, balance becomes 50 − 25 + 300 = 325.
+
+**Alternatives rejected:**
+- Net-delta funding (wins fund bets in same batch) — breaks the "bets must be funded by current balance" invariant; opens an abuse vector where clients pad batches with wins to over-extend bets.
+- Per-action sequential apply with first-failure rollback — breaks "atomic" semantics; produces ordering-dependent results.
+- Reject only the offending bet but apply the wins — violates atomicity; complicates idempotency (some rows applied, some rejected within a single action_id-set).
+
+**Implementation:** `src/services/wallet.service.ts` → `processActions` sums totals, branches on `totalBet > balance`, persists every input action with the corresponding status. Balance update on the apply path is `balance - totalBet + totalWin`.
+
+---
+
+## D22. Win prerequisites: permissive (no matching bet required)
+
+**Question:** Must a `win` action correspond to a prior `bet` for the same `game_id` to be applied?
+
+**Decision:** No. A win is accepted as a standalone credit. The aggregator does NOT validate "win matches a prior bet."
+
+**Rationale:**
+- Spec scenarios D and F describe a bet followed by a win, but the contract text in §2.1 imposes no "prior bet required" rule. Inferring one would be over-engineering.
+- Real aggregators (Hub88, EveryMatrix, SoftSwiss) treat the upstream provider as the source of truth: if the provider says "credit 250," we credit 250. Game-level matching is the provider's responsibility, not the wallet's.
+- The cross-round exploit (bet→rollback→win against the same game_id) is the documented known gap from D1 (Story 1, spec-literal). Adding a "win requires bet" check here would partially fix the exploit at the cost of breaking legitimate flows (free spins, bonus wins, promotional credits) — wrong trade-off for a spec-literal implementation.
+
+**Alternatives rejected:**
+- Reject win when no applied bet exists for `(user_id, currency, game_id)` — partially mitigates cross-round exploit but breaks free-spin and bonus-credit flows; not spec-required; out of scope for a take-home.
+- Defer to phase b5+ — would require backwards-incompatible service changes later; cheaper to lock the contract now.
+
+**Implementation:** `processActions` does NOT query for prior bets. Wins are applied as a positive delta to balance unconditionally (subject to the per-batch atomic check from D21).
+
+---
+
+## D23. Spec arithmetic inconsistencies in scenarios D and F
+
+**Observation:** The spec documents seeded balance `74322001` and gives final balances for scenarios D and F that do not balance against that seed under the documented operations.
+
+| Scenario | Operations                       | Math-correct final | Spec-stated final | Drift |
+| -------- | -------------------------------- | -----------------: | ----------------: | ----: |
+| D        | bet 100 + win 250 (one request)  | 74322151           | 74322051          |  −100 |
+| F        | bet 100 then win 700 (two reqs)  | 74322601           | 74322801          |  +200 |
+
+**Decision:** Assert the math-correct value; flag spec drift in README "Assumptions" section.
+
+**Rationale:**
+- The seed value (74322001) and the per-action amounts (100, 250, 700) are unambiguous in the spec. The arithmetic relationship `final = seed − bet + win` is the only meaningful contract — the stated finals appear to be transcription errors.
+- Asserting the spec values would force the implementation to be intentionally wrong (e.g., a constant fudge factor, or applying operations against a different seed). Either makes the code unreviewable.
+- Tests `acceptance_D__bet_100_plus_win_250_in_one_call__math_correct_balance` and `acceptance_F__bet_100_then_win_700_separate_calls__math_correct_balance` carry the rationale inline so future maintainers don't try to "fix" the assertion to match the spec literal.
+
+**README impact:** Add to README's "Spec gaps observed" / "Assumptions" section, alongside D16 (scenario K typo). Wording:
+
+> Scenarios D and F document final balances that do not balance against the
+> documented seed (74322001) under the documented operations. We assert the
+> math-correct values (74322151 for D, 74322601 for F) and flag this as a
+> transcription error in the spec.
+
+---
+
+## D24. Non-JSON content-types rejected globally
+
+**Decision:** A catch-all `addContentTypeParser('*')` rejects every content-type other than `application/json` with HTTP 415. This guarantees the HMAC verifier (registered only on application/json) is never bypassed by exploiting Fastify's default text/plain parser or any other built-in.
+
+**Rationale:** Defense in depth. Without the catch-all, Fastify's default `text/plain` parser ingests non-JSON bodies and the route's schema layer rejects them with 400 — but the HMAC layer never runs. Today the schema rejects all string payloads so there is no exploit, but closing the bypass now prevents a future regression if any route ever accepts a string-typed body.
+
+**Implementation:** `src/plugins/hmac.ts` calls `fastify.removeAllContentTypeParsers()` first (kills both the default JSON and text/plain parsers), then registers the HMAC-enforcing `application/json` parser, then registers the `*` wildcard rejector. Fastify prefers exact-match registrations over wildcard, so application/json requests still flow through the HMAC verifier and only non-JSON traffic hits the 415 path.
+
+**Test:** `test/integration/routing.spec.ts → content_type_unknown_no_hmac_bypass` sends a non-JSON body with a deliberately INVALID `HMAC-SHA256` header; the response is 415 (not 403), confirming the request was rejected before the HMAC code ran. Response body (Fastify default envelope): `{"statusCode":415,"error":"Unsupported Media Type","message":"Unsupported Media Type"}`.
+
+---
+
+## D25. Rollback semantics: spec-literal mirror
+
+> ⚠️ AMENDED by [[decisions#D38]] (b3-redux): persistence clause revised — rollback row stores TARGET's amount (or NULL on pre_rollback_pending) and ENVELOPE game/game_id/finished, since rollback wire shape has neither client amount nor client game_id. State table semantics unchanged.
+
+**Question:** When a `rollback` action targets a prior action, what balance delta and what state transition does the system apply, and which target states are not rollbackable?
+
+**Decision:** A rollback mirrors the target action's balance effect and is classified per a fixed state table:
+
+| Target | Effect |
+|---|---|
+| `action_type='bet'`, `status='applied'` | credit `target.amount` back; target `applied → rolled_back`; rollback row `status='applied'` + `tx_id` |
+| `action_type='win'`, `status='applied'` | debit `target.amount`; target `applied → rolled_back`; rollback row `status='applied'` + `tx_id` |
+| `action_type='rollback'` (any status) | reject, code **201** (rollback-of-rollback) |
+| target `status='rejected'` | reject, code **202** (never applied — nothing to reverse) |
+| target `status='rolled_back'` | reject, code **202** (already reversed) |
+| target `status='pre_rollback_pending'` | reject, code **202** (target is itself a pending rollback) |
+| target `status='noop_matched_pre_rollback'` | reject, code **202** (target was already neutralized) |
+| target not found in DB | persist rollback as `pre_rollback_pending` (see [[decisions#D30]]) |
+
+The rollback action row persists with the CLIENT's stated `amount`/`game_id` for audit; the balance delta uses the TARGET's `amount × sign` (`+1` for rollback-of-bet, `−1` for rollback-of-win). A rollback row is terminal: it persists as `applied` (happy path) or `rejected` (error path), never `rolled_back`.
+
+**Rationale:** Spec §2.2 defines rollback as the reversal of a single prior action keyed by `original_action_id`. Mirroring the target's own amount (not the client's) guarantees the reversal is exact even if the client misstates the amount — the wallet is the source of truth for what was actually applied. The 201/202 split matches [[decisions#D5]]: 201 is structurally impossible-to-reverse (a rollback), 202 is "the original is not in a reversible state."
+
+**Worked example (state table):** balance=1000. `bet 100` applied → balance 900, bet row `applied`. `rollback(original=bet)` → delta `+100` (target is a bet) → balance 1000; bet row `applied → rolled_back`; rollback row `applied` with `tx_id`. A second `rollback(original=bet)` → target now `rolled_back` → reject **202**. A `rollback(original=firstRollback)` → target `action_type='rollback'` → reject **201**.
+
+**Alternatives rejected:**
+- Use the client's stated amount for the balance delta — lets a buggy/malicious provider over- or under-credit on reversal; the wallet must reverse exactly what it applied.
+- Allow rollback of a `rejected` original (no-op success) — hides provider bugs; 202 surfaces the contradiction.
+
+**Implementation:** `src/services/wallet.service.ts` rollback path classifies each rollback against the target fetched via `findActionById` inside the request transaction; `src/models/errors.ts` adds `RollbackOfRollbackError` (201) and `OriginalNotRollbackableError` (202).
+
+---
+
+## D26. Cross-currency / cross-user rollback: strict scope match
+
+**Question:** `action_id` is globally unique ([[decisions#D7]]), so a rollback's target can be looked up without knowing the account. Must the request's `(user_id, currency)` match the target's?
+
+**Decision:** Yes — strict scope match. The target lookup by `action_id` is unqualified (global uniqueness), but after the row is found, `request.user_id === target.userId` AND `request.currency === target.currency` is required. Any mismatch → reject with code **202** (cross-account, folded into ORIGINAL_NOT_ROLLBACKABLE).
+
+**Rationale:** A rollback applies a balance delta to the requesting `(user_id, currency)` account row (the one locked `FOR UPDATE`). Crediting/debiting account A based on an action that belongs to account B would corrupt both ledgers. The provider must roll back within the same scope it placed the action.
+
+**Worked example:** `bet 100` by `(userA, USD)` applied. Request `{ user_id: userA, currency: EUR, action: rollback, original_action_id: <bet> }` → target found but `target.currency='USD' ≠ 'EUR'` → reject **202**, no balance change to either account.
+
+**Alternatives rejected:**
+- Apply the delta to the target's own account regardless of the request scope — the request's HMAC + account lock are for the requested account; mutating a different account row outside the lock is a concurrency and authorization hole.
+
+**Implementation:** scope check in the rollback classifier, after `findActionById`, before computing the delta.
+
+---
+
+## D27. Rollback in mixed batch: pure-rollback exclusive
+
+> ⚠️ RETIRED by [[decisions#D38]] (b3-redux, Q5 Option E): mixed bet+win+rollback batches are permitted per spec §2.1 example. No route-layer homogeneity guard. Code 203 retired.
+
+**Question:** May a single `/process` request's `actions` array mix `rollback` with `bet`/`win`?
+
+**Decision:** No. A request is EITHER all `rollback` OR all non-rollback (`bet`/`win`). A mixed array → reject at the **route layer** with `MixedBatchTypeError` (see [[decisions#D33]], code 203 / HTTP 400) BEFORE the service runs. Multiple rollbacks in one request ARE allowed; multiple bets/wins (and bet+win) in one request remain allowed (b3/b4 unchanged).
+
+**Rationale:** Rollback funding (D28) composes deltas differently from bet/win funding (D21) — a bet credits nothing while it waits on a same-batch rollback credit, and letting a rollback-credit fund a same-batch bet would re-introduce the abuse vector D21 closes. Keeping the two batch shapes disjoint makes each funding rule provable in isolation and keeps the service's two code paths non-interleaved. Real aggregators send settlement and reversal envelopes separately.
+
+**Alternatives rejected:**
+- One unified funding pass over bet+win+rollback — couples two independently-audited rules; a rollback credit funding a bet in the same envelope is exactly the over-extension D21 forbids.
+- Enforce in the service — the service contract stays "homogeneous atomic batch"; boundary rejection keeps it clean and gives a deterministic 4xx (same reasoning as [[decisions#D20]]).
+
+**Implementation:** `src/routes/process.route.ts`, after the D20 dedupe loop and before building the internal action list: if `actions` contains both a rollback and a non-rollback, throw `MixedBatchTypeError`.
+
+---
+
+## D28. Rollback funding rule: D11-strict, batch-atomic
+
+> ⚠️ ABSORBED by [[decisions#D38]] (b3-redux, Q5 Option E): the separate rollback-funding rule becomes Pass 2's in-order non-negative running-balance floor. No distinct rollback funding concept.
+
+**Question:** A pure-rollback batch nets to a balance change. When is it rejected?
+
+**Decision:** Pre-apply check over the applicable (classified-`applied`) rollbacks only:
+`balanceAfter = currentBalance + Σ(rollback-of-bet credits) − Σ(rollback-of-win debits)`.
+If `balanceAfter < 0` → reject the ENTIRE batch with code **100**; every rollback row in the batch persists `status='rejected'`, `errorCode=100`; targets untouched; balance unchanged. Otherwise apply all (see D25 per-row classification for 201/202/pre-pending rows, which do NOT contribute to the delta).
+
+**Rationale:** [[decisions#D11]] (no negative balance globally) explicitly covers win-rollbacks (a debit). Mirrors [[decisions#D21]]'s all-or-nothing atomicity: a rollback batch either fully applies or fully rejects on the funding rule — no half-applied ledger. Per-row 201/202/pre-pending classification is orthogonal to the funding check (those rows change no balance, so they persist with their classified status regardless of the funding outcome).
+
+**Worked example:** balance=200. `[rollback-of-bet 50, rollback-of-win 100]` → delta `+50 − 100 = −50` → `balanceAfter=150 ≥ 0` → apply all; balance 150; both targets `applied → rolled_back`. balance=200, `[rollback-of-bet 50, rollback-of-win 300]` → delta `−250` → `balanceAfter=−50 < 0` → reject ALL with code 100; both rollback rows `rejected`/100; both targets stay `applied`; balance stays 200.
+
+**Alternatives rejected:**
+- Per-rollback sequential apply with first-negative stop — ordering-dependent, breaks atomicity.
+- Allow the batch and clamp balance at 0 — silently loses money; violates D11.
+
+**D28 × D30 precedence:** when the funding check fails, the "entire batch" wording governs — EVERY rollback row in the batch persists `rejected`/`errorCode=100`, including any `pre_rollback_pending`-classified or 201/202-classified sibling rows (their verdict is flattened). A pre-rollback that shares a batch with a funding-failing applicable rollback does NOT survive as `pre_rollback_pending`; the client must resend it. Net effect is consistent (those rows changed no balance anyway); the batch-atomic contract from D21 is honored literally for the rollback batch.
+
+**Implementation:** `src/services/wallet.service.ts` rollback path: classify all → sum deltas of the `applied` set → one funding branch → persist + one `updateBalance`.
+
+---
+
+## D29. State transitions: single-direction, terminal rollback rows
+
+**Question:** Which state transitions are legal during rollback-apply?
+
+**Decision:** `applied → rolled_back` is the ONLY transition rollback-apply performs (on the target). Rollback action rows are terminal — they never become `rolled_back` (any rollback targeting one → 201, D25). `rolled_back`, `rejected`, `pre_rollback_pending`, `noop_matched_pre_rollback` are all terminal w.r.t. further rollback (any rollback targeting one → 202, D25). There is no "undo the undo."
+
+**Rationale:** A single-direction, terminal-row model makes the audit history append-only in spirit (only one column flips, once, on the target) and makes 201/202 unambiguous. Re-rollback semantics are undefined in the spec and would require a counter/stack — out of scope and a known abuse surface.
+
+**Implementation:** the only `UPDATE actions SET status='rolled_back'` is on the classified-applied targets; no code path writes any other status onto an existing row.
+
+---
+
+## D30. Non-existent original action: pre-rollback persistence (b7 absorbed into b5)
+
+> ⚠️ AMENDED by [[decisions#D38]] (b3-redux): pre-rollback logic unchanged; pre_rollback_pending row's amount is NULL (no client amount), game/game_id/finished from envelope. Matching/noop behavior preserved.
+
+**Question:** A rollback arrives whose `original_action_id` is not yet in the DB (reversal before settlement). What happens, and what happens when the matching bet/win later arrives?
+
+**Decision:**
+1. Rollback with unknown `original_action_id` → persist the rollback row `status='pre_rollback_pending'`, no balance change, no `tx_id`. (Stored forever — [[decisions#D9]], no TTL.)
+2. When a later `bet`/`win` arrives whose `action_id` equals an existing `pre_rollback_pending` row's `original_action_id`:
+   a. the bet/win persists `status='noop_matched_pre_rollback'`, no balance change, no `tx_id`;
+   b. the pending pre-rollback row stays `pre_rollback_pending` forever;
+   c. the bet/win returns a success-shaped response with `tx_id: null`.
+3. A second incoming rollback for a target that already has a `pre_rollback_pending` row → reject **202** (target is itself a pending rollback, D25).
+4. The bet/win path MUST check for a matching `pre_rollback_pending` row BEFORE applying normal funding logic, while holding the account row `FOR UPDATE` (concurrency: prevents a bet applying then a concurrent rollback seeing it as `applied` instead of pre-empting it).
+5. **Matched-noop rows are NOT state-changing and persist as `noop_matched_pre_rollback` regardless of batch funding outcome.** In a non-rollback batch where some bets/wins match a pre-rollback and others are normal, only the non-matched contribute to the D21 funding check; if the non-matched fail funding, the state-changing rows reject per D21 but the matched-noop rows still persist as `noop_matched_pre_rollback` (a non-event cannot be "rejected for insufficient funds").
+
+**Rationale:** Spec scenarios I and J require a pre-rollback to neutralize a later matching bet/win. Out-of-order delivery (reversal before settlement) is normal in aggregator integrations. Persisting forever (D9) avoids inconsistency if the original is merely delayed. The `FOR UPDATE` requirement closes the bet-applies-then-rollback-sees-applied race. Treating matched-noop as never-rejectable keeps D21's contract scoped to rows that actually move money — a no-op has no funding to fail.
+
+**Worked example (scenario I):** balance=X, no prior bet. Request 1 `{action: rollback, original_action_id: B, amount:100, game_id:G}` → rollback row `pre_rollback_pending`, `tx_id=null`, balance X. Request 2 `{action: bet, amount:100, action_id: B, game_id:G}` → bet row `noop_matched_pre_rollback`, `tx_id=null`, balance X. 2 rows total, balance never moved.
+
+**Worked example (matched-noop in failing batch):** balance=50. Pre-existing `pre_rollback_pending` for `action_id=B1`. Request `[bet B1 amount 10 (matches pre-rollback), bet B2 amount 100 (normal)]` (all non-rollback → D27 allows). B1 → `noop_matched_pre_rollback` (non-event). Funding check uses only B2: `totalBet=100 > 50` → B2 rejected/100. Final: B1 = `noop_matched_pre_rollback` (`tx_id=null`), B2 = `rejected`/100, balance 50.
+
+**Alternatives rejected:**
+- Reject a rollback with unknown original → breaks scenarios I/J; out-of-order delivery is legitimate.
+- Apply the bet/win then immediately roll it back when the pre-rollback exists → two balance moves + extra rows for a guaranteed net-zero; the noop is simpler and matches the spec's "noop" wording.
+- Reject matched-noop rows when a sibling normal bet fails funding → punishes a non-event for an unrelated row's funding failure; contorts the code (the noop branch would need to know the batch's funding result).
+
+**Implementation:** `src/db/actions.repository.ts` adds `findPendingPreRollbackForAction(db, actionId)`; `wallet.service.ts` non-rollback path checks it per action under the account `FOR UPDATE` lock before the D21 sum.
+
+---
+
+## D31. Schema for rollback action: full, lenient
+
+> ⚠️ REVISED by [[decisions#D38]] (b3-redux): rollback wire schema is `{ action: 'rollback', action_id, original_action_id }` — 3 fields only. No client `amount`, no client `game_id`. Server uses target's amount for the delta; envelope provides game/game_id/finished.
+
+**Question:** What is the wire schema for a `rollback` action?
+
+**Decision:** Required fields only, `additionalProperties: false`:
+`action: Literal('rollback')`, `action_id: Uuid`, `original_action_id: Uuid`, `amount: Amount` (Integer ≥ 1, ≤ MAX_SAFE_INTEGER), `game_id: Uuid`. No `finished` field (matches the no-`finished` pattern from `win`). For an applied target the server uses the TARGET's amount for the balance delta but persists the CLIENT's stated `amount`/`game_id` in the rollback row for audit; for `pre_rollback_pending` rows (no target exists) the client's stated `amount`/`game_id` ARE the persisted values.
+
+**Rationale:** Symmetry with bet/win wire shape; `original_action_id` is the new required key. `additionalProperties:false` per branch keeps the boundary strict ([[bugs#BUG-3]]). `amount`/`game_id` required even though the server may not use `amount` for the delta — the provider always knows what it intended; we audit it and (D22 stance) trust `game_id` without cross-checking a prior bet.
+
+**Alternatives rejected:**
+- Omit `amount` from the rollback schema (server derives from target) — loses the provider's stated intent for audit; breaks pre-rollback (no target to derive from).
+- Add an optional `finished` — meaningless for a reversal; `win` already establishes the no-`finished` precedent.
+
+**Implementation:** `src/schemas/process.ts` `RollbackActionSchema`; `ActionSchema = Type.Union([Bet, Win, Rollback])`.
+
+---
+
+## D32. Three-way action union under Ajv strict
+
+**Question:** Does widening `ActionSchema` from a 2-way to a 3-way `Type.Union` with `additionalProperties:false` on each branch still reject unknown action types and extra fields with 400?
+
+**Decision:** Yes — keep the existing `Type.Union([...])` pattern, just add the third branch. TypeBox `Type.Union` emits JSON-Schema `anyOf`; the three branches are disjoint by their `action` literal discriminator, so a valid rollback matches exactly one branch and an extra/unknown field fails all three (each is `additionalProperties:false`) → Ajv 400. No `discriminator`/`oneOf` keyword change needed; the project's Ajv config (`removeAdditional:false, coerceTypes:false`) is unchanged.
+
+**Rationale:** The 2-way union already proves the mechanism under this exact Ajv config (`win_extra_field` and `mixed_batch_with_unknown_action_type` pass with 400). A 3-way `anyOf` is mechanically identical with one more disjoint member; no behavioral change. Verified against TypeBox docs (Ajv setup) + the existing passing tests rather than introducing an Ajv `discriminator`, which would add a keyword dependency for no gain.
+
+**Alternatives rejected:**
+- Switch to Ajv `discriminator: { propertyName: 'action' }` — requires `discriminator:true` in Ajv options and `oneOf`; more config surface, no behavioral benefit over the proven `anyOf` approach.
+
+**Implementation:** `src/schemas/process.ts` one-line union widening; b5 validation-matrix tests lock the 400 behavior for the rollback branch.
+
+---
+
+## D33. Error code for mixed-batch-type rejection: 203 / HTTP 400
+
+> ⚠️ RETIRED by [[decisions#D38]] (b3-redux, Q5 Option E): code 203 MIXED_BATCH_TYPES removed from ErrorCode, httpStatusForCode, and the D5 grid. Mixed batches are permitted per spec §2.1.
+
+**Question:** [[decisions#D27]] needs an error for mixing rollback with bet/win. [[decisions#D5]] reserves 100/103/200/201/202. What code and HTTP status?
+
+**Decision:** New domain error code **203** `MIXED_BATCH_TYPES`, mapped to **HTTP 400**, structured body `{ code: 203, message: "Cannot mix rollback with bet/win in one request" }`. Implemented as a `DomainError` subclass `MixedBatchTypeError` so it routes through the consolidated error handler (consistent `{code,message}` shape), NOT a raw `Error` with `statusCode:400` (which would emit Fastify's default envelope — the inconsistency called out in [[bugs#BUG-6]]).
+
+**Rationale:** It is a client-shape error (like validation) → 400, not 422. Reusing a raw 400 would lose the structured body and diverge from every other domain error. Adding it to the `ErrorCode` frozen object forces a compile-time mapping in `httpStatusForCode`'s exhaustive `switch` (the `never` guard, [[bugs#BUG-4]]) — a new code can never silently 500.
+
+**D5 table addendum:**
+
+| Code | Constant | Meaning | HTTP |
+|---|---|---|---|
+| 203 | MIXED_BATCH_TYPES | rollback mixed with bet/win in one request | 400 |
+
+**Alternatives rejected:**
+- Raw `Error` + `statusCode:400` — Fastify default envelope, inconsistent shape ([[bugs#BUG-6]] class of problem).
+- Reuse 200 (idempotency) — semantically wrong; this is a batch-composition error, not an idempotency conflict.
+
+**Implementation:** `src/models/errors.ts` adds `MIXED_BATCH_TYPES: 203` to `ErrorCode` and `MixedBatchTypeError`; `src/plugins/error-handler.ts` `httpStatusForCode` adds `case ErrorCode.MIXED_BATCH_TYPES: return 400`.
+
+---
+
+## D34. Sum-overflow as a structured domain error (b5.1)
+
+**Question:** The pre-existing sum-overflow guard in `src/routes/process.route.ts` threw a raw `Error & { statusCode: 400 }`, producing Fastify's default 4xx envelope (`{statusCode,error,message}`) — inconsistent with the project's `{code,message}` `DomainError` shape. Stay raw, or route through `DomainError`?
+
+**Decision:** New domain error `AmountSumOverflowError`, code **204**, HTTP **400**, structured body `{"code":204,"message":"Sum of action amounts exceeds MAX_SAFE_INTEGER"}`. Routes through the consolidated error handler like every other domain error.
+
+**Rationale:** Envelope consistency. The project commits to `{code,message}` as the wire shape for every domain error. Mixing envelope shapes within one handler is the [[bugs#BUG-6]] class of problem — tolerable as a "low-risk operational error" until a sibling `DomainError` (`MixedBatchTypeError` 203, also HTTP 400) lands next to it and makes the divergence visible. Closing it now prevents a future regression and removes an undocumented exit shape.
+
+**D5 table addendum:** code **204** = `AMOUNT_SUM_OVERFLOW` = HTTP **400**.
+
+**Alternatives rejected:** Leave as a raw `Error` — inconsistent envelope, undocumented exit shape, [[bugs#BUG-7]].
+
+**Implementation:** `src/models/errors.ts` adds `AMOUNT_SUM_OVERFLOW: 204` + `AmountSumOverflowError`; `src/routes/process.route.ts` replaces the raw throw with `throw new AmountSumOverflowError()`; `src/plugins/error-handler.ts` `httpStatusForCode` fall-through-groups `204` with the existing 400 codes. Tests `win.spec.ts → batch_sum_overflows_max_safe_integer_rejected_code_204` asserts the exact bytes. Note: `bet.spec.ts → bet_amount_exceeds_max_safe_integer_returns_400` is NOT a 204 case — a single 20-digit amount is rejected by Ajv's per-action `maximum:MAX_SAFE_INTEGER` bound (Fastify validation envelope, 400) before the route sum-guard runs; only the multi-amount SUM exceeding MAX_SAFE reaches `AmountSumOverflowError`.
+
+---
+
+## D35. 415 response shape: structured domain error (b5.1)
+
+**Question:** The catch-all content-type parser from [[decisions#D24]] produced its 415 via Fastify's default envelope ([[bugs#BUG-6]]). Use the project's `{code,message}` shape instead?
+
+**Decision:** New domain error `UnsupportedMediaTypeError`, code **205**, HTTP **415**, structured body `{"code":205,"message":"Unsupported Media Type"}`. The catch-all parser passes it to its `done` callback; it routes through the consolidated handler.
+
+**Rationale:** Same as D34 — envelope consistency across every error path, including the defense-in-depth 415 (which closes the HMAC bypass per D24). Verified: Fastify routes content-type-parser errors through `setErrorHandler` (same mechanism the 403 empty-body path relies on, [[bugs#BUG-1]]); a `DomainError` from the parser hits the `instanceof DomainError` branch and yields 415 + `{code:205,message}` with NO error-handler change beyond mapping the new code.
+
+**D5 table addendum:** code **205** = `UNSUPPORTED_MEDIA_TYPE` = HTTP **415**.
+
+**Alternatives rejected:** Leave the Fastify default envelope — the inconsistency [[bugs#BUG-6]] flags; now closed.
+
+**Implementation:** `src/models/errors.ts` adds `UNSUPPORTED_MEDIA_TYPE: 205` + `UnsupportedMediaTypeError`; `src/plugins/hmac.ts` catch-all `addContentTypeParser('*')` passes `new UnsupportedMediaTypeError()` to `done`; `src/plugins/error-handler.ts` `httpStatusForCode` adds `case ErrorCode.UNSUPPORTED_MEDIA_TYPE: return 415`. Tests `routing.spec.ts → content_type_*_code_205` + `content_type_unknown_no_hmac_bypass` assert exact bytes (the bypass test keeps its `not.toBe(403)` closure assertion).
+
+**Consolidated D5 grid (post-b5.1):** 100→400, 103→404, 200/201/202→422, 203→400, 204→400, 205→415.
+
+---
+
+## D36 (note, not a new code). Invalid-JSON path envelope — KNOWN GAP, deferred
+
+**Observation:** `src/plugins/hmac.ts`'s `application/json` parser still emits its "Invalid JSON" failure (good HMAC, malformed body) as a raw `Error & {statusCode:400}` → Fastify default envelope, same class as the now-closed [[bugs#BUG-7]]. Surfaced during the b5.1-1 code review once 204/205 made envelope consistency the norm.
+
+**Decision:** NOT fixed in b5.1. The b5.1 scope deliberately locked the new error codes to 204/205 (D34/D35); converting the JSON-parse path needs its own code + decision and would change the body shape of an HMAC-contract path asserted by `auth.spec.ts → sig_check_runs_before_json_parse__good_sig_with_malformed_json_returns_400`. Tracked as [[bugs#BUG-9]] for a future sub-phase; not bundled into the b5 commit. The 403 empty-body path is a deliberate spec exception (must stay raw, not `{code,message}`).
+
+---
+
+## D37. RTP query scale strategy — deferred to phase e (not a b3/b4/b5-redux blocker)
+
+**Question:** The b3-redux schema denormalizes `game`/`game_id`(text)/`finished` onto `actions` rows (Q2 Option B), making D6's rounds metric a single-table aggregate: `COUNT(DISTINCT game_id) WHERE action_type='bet' AND status='applied' AND created_at IN window`. At the D19 scale target (≈1M rounds × 1K users, billions of rows long-term) a naive `COUNT(DISTINCT)` full-scan will not hold the RTP p99 < 200ms bar. Solve now, or defer?
+
+**Decision:** Schema stays denormalized now — **no `rounds` table** (Q2 Option B locked). The scale strategy is an explicit **phase e** deliverable, designed alongside the `/reports/rtp/users` + `/reports/rtp/casino` contracts and validated by the phase f benchmark. Candidate techniques to evaluate then (not pre-committed): range partitioning of `actions` by `created_at`; a rollup / materialized view of `(game_id → first applied bet, window)` or an `rtp_rounds_summary`; covering / partial indexes scoped to `action_type='bet' AND status='applied'`. **This is NOT a blocker for b3-redux / b4-redux / b5-redux** — the D6 query is *correct* under Option B today, merely not yet scale-tuned.
+
+**Rationale:** Avoid premature optimization. The exact access pattern (time-window + currency + per-user vs casino-wide filters) is only fully known once the RTP endpoint contracts exist (phase e); the partitioning-vs-materialized-view trade-off depends on real benchmark numbers (phase f). Locking a `rounds` table now (Q2 Option A) to "pre-solve" scale would also cost the per-request `finished` audit history and add a join with zero benefit to the D6 query (see Q2 analysis). Recorded here so a future reviewer sees scale was consciously scheduled, not missed.
+
+**Alternatives rejected:** Build the rounds/summary table in b3-redux — premature; access pattern unknown until phase e; forfeits Q2-B's audit-history and single-table-aggregate advantages before any benchmark justifies the cost.
+
+---
+
+## D38. Wire-shape correction track (b3-redux) — supersedes parts of D21/D25/D27/D28/D30/D31/D33
+
+**Context:** b3–b5.1 were built against a paraphrased wire shape and soft-reset to b2. The corrected spec §2.1 shape moves `game`/`game_id`/`finished` to the **request envelope** (not per-action) and makes `rollback` a 3-field action `{action, action_id, original_action_id}`. The full re-brainstorm (Q1–Q7) + Q4×Q5 composition lock governs the rebuild. This entry records the deltas; unrevised decisions stand.
+
+**Locked outcomes:**
+
+- **D21 — AMENDED (core preserved).** "Bets-first funding" survives verbatim as **Pass 1**: `Σ amount` over `verdict=NEW ∧ action='bet'` vs `preBatchBalance`; `>` ⇒ reject the whole batch (all NEW rows `rejected`/100, replays untouched, no balance change). Wins/rollback credits never raise the Pass 1 gate. All-or-nothing atomicity unchanged. Only the framing changed: Pass 1 is now the pre-pass to an in-order Pass 2 (Q5 Option E).
+- **D25 — persistence clause AMENDED.** Rollback delta still mirrors the **target's** amount. The "persist client's amount/game_id" clause is void — rollback has neither; persist target's amount (or NULL when pre-pending) and the **envelope** game/game_id/finished. (b5-redux.)
+- **D27 — RETIRED.** Mixed bet+win+rollback batches are permitted (spec §2.1 example + "process in request order, atomically"). No route-layer homogeneity guard.
+- **D28 — ABSORBED.** The separate rollback-funding rule becomes **Pass 2**'s in-order non-negative running-balance floor (catches rollback-of-win debits). No distinct rollback funding concept. (b5-redux.)
+- **D30 — persistence clause AMENDED.** Pre-rollback logic stands; the `pre_rollback_pending` row's `amount` is `NULL` (no client amount), `game`/`game_id`/`finished` from envelope. (b5-redux.)
+- **D31 — REVISED.** Rollback wire schema = `{ action: Literal('rollback'), action_id: Uuid, original_action_id: Uuid }` only. No `amount`, no `game_id`. (b5-redux.)
+- **D33 / code 203 `MIXED_BATCH_TYPES` — RETIRED.** Removed from `ErrorCode`, `httpStatusForCode`, and the D5 grid. Consolidated D5 grid (b3-redux): `100→400, 103→404, 200→422, 204→400, 205→415` (201/202 reserved for b5-redux; 203 gone).
+
+**New (b3-redux):**
+
+- **Q2 = denormalize** `game`(text)/`game_id`(text, opaque — NOT uuid)/`finished` onto `actions` rows.
+- **Q3 = single `actions` table, `amount` nullable** (target's amount on applied rollback, NULL on pre-pending). `CHECK (action_type='rollback' OR amount IS NOT NULL)` + forward-looking `CHECK (action_type!='rollback' OR original_action_id IS NOT NULL)`.
+- **Q4 = in-tx pre-check classifier** (`NEW | REPLAY(echo verbatim) | PAYLOAD_MISMATCH`) + cross-account `23505`/`actions_pkey` catch → `IdempotencyConflictError` (code 200 / HTTP 422). Payload-identity tuple = `(user_id, currency, action_type, amount, original_action_id)`; envelope fields excluded. D20 within-request dedupe stays route-level. **b6 eliminated** — idempotency ships in b3-redux (scenario H is a bet replay).
+- **Q5 = Option E** — Pass 1 (bets-first vs preBatchBalance) then Pass 2 (in request order, atomic, non-negative running floor). Replays contribute 0 to both passes.
+- **Envelope (C4):** PAYLOAD_MISMATCH/23505 → 422 `{code:200}`; Pass1/Pass2 fail → 4xx `{code:100}` no transactions; pass + ≥1 NEW applied or ≥1 REPLAY non-rejected → 200 `{game_id,transactions,balance}`; all-REPLAY all-rejected → cached rejection `{code,message}` no transactions.
+
+**Sub-phase plan:** b3-redux (envelope + bet + cross-request idempotency) → b4-redux (win) → b5-redux (rollback + pre-rollback + in-batch target resolution G1) → c (Docker) → d (security) → e (RTP + D37) → f (runner + benchmark).

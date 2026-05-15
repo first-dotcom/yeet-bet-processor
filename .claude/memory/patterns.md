@@ -4,18 +4,107 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 
 ---
 
+## b3-redux canonical walk (wire-shape-correct — authoritative; see [[decisions#D38]])
+
+The "Rollback-batch composition", "Pre-rollback matching", "Three-way action union", and "Mixed-type batches (bet + win)" sections below were written against the pre-reset wrong wire shape. They are REFERENCE-ONLY until b4-redux/b5-redux re-derive them. For b3-redux follow this:
+
+**Wire shape.** Request envelope: `{ user_id, currency, game?, game_id?, finished?, actions? }`. `game`/`game_id`/`finished` are envelope-level (optional at schema; route requires them when `actions` present). bet action = `{ action:'bet', action_id, amount }` (NO per-action game_id/finished). No `actions` (or empty) ⇒ balance lookup → `{ balance }`. Success-with-actions response (exact field order): `{ game_id, transactions:[{action_id, tx_id}], balance }` — NO `status` on the wire. `game_id` is opaque **text**, not a UUID.
+
+**Service (one `db.transaction`):** `findForUpdate` (→ `account_not_found`); `preBatchBalance = balance`. **Classifier:** one `findActionsByIds` (`inArray`) SELECT; per action → `NEW` | `REPLAY(storedRow)` (payload-identity match on `(userId,currency,actionType,amount,originalActionId)`) | `PAYLOAD_MISMATCH`. Any mismatch → return `{kind:'idempotency_conflict'}` (route throws OUTSIDE tx → 422/code 200). **Pass 1:** `Σ amount` over `NEW ∧ bet`; `> preBatchBalance` → all NEW rows `rejected`/100 (replays untouched) → `insufficient_funds`. **Pass 2:** walk actions in request order, running balance from `preBatchBalance`, NEW bet `−amount`, REPLAY 0; floor `<0` ⇒ same as Pass 1 fail. Persist NEW rows only (`applyTx:true` → fresh tx_id); echo REPLAY rows verbatim; `updateBalance` iff running changed. Return `success` with transactions in request order. The ONLY in-tx throw is the cross-account `23505`/`actions_pkey` race (pg auto-aborts) → re-throw `IdempotencyConflictError`. Return-result-object pattern everywhere else (never throw inside the tx — audit/rejected rows must commit).
+
+**Envelope (C4):** PAYLOAD_MISMATCH/23505 → 422 `{code:200,message}`; Pass1/Pass2 fail → 4xx `{code:100,message}` (no transactions); pass + ≥1 NEW applied or ≥1 REPLAY non-rejected → 200 `{game_id,transactions,balance}`; all-REPLAY all-`rejected` → cached rejection `{code,message}` (no transactions).
+
+---
+
 ## HMAC verification
 
 - Lives inside `fastify.addContentTypeParser('application/json', { parseAs: 'buffer' }, ...)`
 - NEVER in `onRequest` or `preValidation` hooks
 - Pure HMAC helpers in `src/lib/hmac.ts` — no Fastify import
 - Thin Fastify wrapper in `src/plugins/hmac.ts`, wrapped with `fastify-plugin` so the parser + error handler apply globally
-- Plugin call removes the built-in JSON parser first (`removeContentTypeParser('application/json')`) before installing its own
+- Plugin call removes ALL built-in parsers first (`removeAllContentTypeParsers()`) before installing its own. This kills Fastify's default text/plain parser too — without this, the HMAC layer is bypassable by a text/plain body (see [[decisions#D24]])
+- After installing the application/json HMAC parser, a catch-all `addContentTypeParser('*')` rejects every other content-type with HTTP 415 (Fastify default error envelope). Closes the defense-in-depth gap where non-JSON requests would otherwise reach the route handler without HMAC enforcement
 - Plugin takes `secret` via options (`{ secret: string }`) — server.ts passes `config.HMAC_SECRET`. Keeps the plugin pure/testable.
 - `crypto.timingSafeEqual` with length pre-check (function throws on mismatch — pre-check makes it safe)
 - Authorization header redacted from Pino logs
 - 403 empty-body invariant: HMAC plugin throws `Error` with `statusCode: 403`; the global error handler in `src/plugins/error-handler.ts` maps any 403-status error to an empty body (see "Error handler" section below and [[bugs#BUG-1]])
 - Body to `verifyHmac` is the raw `Buffer` — never `JSON.parse(body).then(stringify)`. Spec §8 example proves whitespace differences change the digest.
+
+## Transactional batch processing
+
+For any request that mutates state across multiple rows (today: `processActions`; tomorrow: rollback fan-out, RTP snapshot writes), use the **return-result-object** pattern, NOT throw-inside-tx:
+
+```ts
+type TxResult =
+  | { kind: 'success'; balance: bigint; transactions: ActionResult[] }
+  | { kind: 'insufficient_funds'; rejectedActions: ActionResult[] }
+  | { kind: 'account_not_found' }
+
+const result = await db.transaction(async (tx) => {
+  const account = await findForUpdate(tx, userId, currency) // .for('update') row lock
+  if (!account) return { kind: 'account_not_found' as const }
+  if (insufficient) {
+    await insertActions(tx, [/* status:'rejected', errorCode:100, applyTx:false */])
+    return { kind: 'insufficient_funds' as const, rejectedActions: ... }
+  }
+  await insertActions(tx, [/* status:'applied', applyTx:true */])
+  await updateBalance(tx, userId, currency, balanceAfter)
+  return { kind: 'success' as const, balance: balanceAfter, transactions: ... }
+})
+
+// Throws happen OUTSIDE the tx so the rejected/audit rows commit:
+if (result.kind === 'account_not_found') throw new AccountNotFoundError()
+if (result.kind === 'insufficient_funds') throw new InsufficientFundsError(result.rejectedActions)
+return { balance: result.balance, transactions: result.transactions }
+```
+
+Why:
+- Drizzle's `db.transaction(async (tx) => …)` rolls the ENTIRE callback back if you throw inside. Throwing on a rejected-action would also wipe its audit INSERT, breaking [[decisions#D8]] (idempotency replay needs the rejected row).
+- Discriminated `TxResult` keeps the service pure (returns data); the route translates to HTTP. Type-safe at the boundary.
+- The `kind: '…' as const` annotations are needed for TS to narrow the union correctly across branches.
+
+Lock acquisition: `tx.select().from(accounts).where(...).for('update').limit(1)` — pessimistic row lock that serialises concurrent writers per account row. Confirmed sufficient for the b3 concurrency probe (`applied=5, rejected=5, balance=0n` from 10 parallel POSTs against balance=500) AND the b4 mixed-batch probe (10 parallel POSTs each `[bet 50, win 50]` against balance=500 — all 20 actions applied, balance stays 500n, no double-counting).
+
+`finished: boolean | null` (nullable bool) — preferred over text-encoded `'true' | 'false' | null`; spec §2.1 doesn't pin persistence semantics, so we use the natural type.
+
+### Mixed-type batches (bet + win) — D21
+
+Extension of the same TxResult flow for batches that mix `bet` and `win` actions. Two key rules:
+
+1. **Bets-only funding check.** Sum the bets (`totalBet`) and sum the wins (`totalWin`) over the batch. If `totalBet > account.balance` → reject the ENTIRE batch (both bets and wins), persist every row with `status='rejected'` + `errorCode=100`, balance untouched. Wins in the same batch do NOT fund the bets — a real aggregator never lets a future settlement credit pay for a present wager.
+2. **Apply path delta.** When the check passes, `balanceAfter = account.balance - totalBet + totalWin`. Every row gets `status='applied'` + a fresh `tx_id`; balance updated once. `actionType` is taken from the discriminator (`a.action`); `finished` is `null` for win rows.
+
+The route layer adds a **sum-overflow guard** before the service is called: if `totalBet > MAX_SAFE_INTEGER` or `totalWin > MAX_SAFE_INTEGER`, reply 400 immediately. Per-action TypeBox bound caps individual amounts at `MAX_SAFE_INTEGER`, but the SUM of validated integers can exceed it; this guard keeps the BigInt math sane and stops pathological inputs from reaching the DB. The sum-guard loop is scoped to bet/win only (`if a.action==='bet' … else if a.action==='win'`) — a `rollback` must NOT fall into the win branch (a bare `else` would corrupt `totalWin`); D27 keeps rollback batches disjoint so their totals stay `0n`.
+
+### Rollback-batch composition (D25 / D28 / D29) — b5
+
+`processActions` branches at the top on `actions.every(a => a.action === 'rollback')` (route D27 already enforces homogeneity; the `.every` is a defensive second line so the D21 and D28 funding rules never interleave). The all-rollback path opens ONE tx, `findForUpdate` (null → `account_not_found`), then **classifies each rollback per the D25 state table** against `findActionById(original_action_id)`:
+
+- target.actionType === 'rollback' → reject **201**
+- target scope ≠ request (user_id/currency) → reject **202** (D26)
+- target.status ≠ 'applied' → reject **202** (covers rejected / rolled_back / pre_rollback_pending / noop_matched_pre_rollback)
+- target applied → `apply`, delta = `target.amount × (bet ? +1 : -1)` (TARGET's amount, not the client's — D25)
+- target not found → `findPendingPreRollbackForAction(original_action_id)` OR already-claimed-in-this-batch (`pendingClaimedInBatch` Set) → reject **202** (D30 item 3); else → `pre_rollback_pending`
+
+`totalDelta = Σ(apply deltas)`; `balanceAfter = balance + totalDelta`. **D28 funding** (mirrors D21's all-or-nothing): `balanceAfter < 0n` → every rollback row persists `rejected`/`errorCode=100`, NO `markRolledBack`, NO `updateBalance`, return `insufficient_funds`. Otherwise insert all classified rows (applied/pending/201/202), then `markRolledBack(applied targets)` — **D29: the only state transition is `applied → rolled_back`**, guarded in the repo by `WHERE … AND status='applied'`. Result kind:
+
+- no apply/pending rows AND ≥1 per-row reject → `rollback_rejected` (route throws the FIRST reject's 201/202 → **HTTP 422**) — parity with a fully-rejected bet batch returning a 4xx domain error
+- ≥1 apply/pending AND ≥1 reject → `partial_success` (**HTTP 200**, `{balance,transactions}` — the casino-aggregator mixed-envelope behavior)
+- all apply, or all pending, or apply+pending (no rejects) → `success` (**HTTP 200**)
+
+The rollback row persists the **client's** stated `amount`/`game_id` for audit (D31); the balance delta uses the **target's** amount. Rollback rows are terminal — never `rolled_back` (any rollback targeting one → 201). Return-result-object pattern is preserved throughout (no throw inside the tx — 201/202/pending audit rows must commit for b6 idempotency).
+
+## Pre-rollback matching (D30) — b5
+
+The non-rollback (bet/win) path, inside the tx and **after `findForUpdate` (account `FOR UPDATE` lock)**, calls `findPendingPreRollbackForAction(tx, a.action_id)` for each incoming action BEFORE the D21 funding sum. A match (a `pre_rollback_pending` row whose `originalActionId` == this action's `action_id`) makes the bet/win a **non-event**: it persists `status='noop_matched_pre_rollback'`, `tx_id=null`, contributes nothing to `totalBet`/`totalWin`, and the pending row stays `pre_rollback_pending` forever (D9, no TTL). The `FOR UPDATE` ordering closes the race where a bet applies then a concurrent rollback sees it as `applied` instead of pre-empting it (probe: `parallel_rollback_and_bet_for_same_action_id_one_wins` asserts the two deterministic consistent outcomes).
+
+**D30.5 (resolved open point):** matched-noop rows persist as `noop_matched_pre_rollback` regardless of the batch's D21 funding outcome — a non-event cannot fail funding. In a mixed batch `[matched bet, normal bet exceeding balance]`: the matched row stays noop, only the normal row(s) reject (`errorCode=100`), `rejectedActions` carries only the state-changing rejected rows. Tests: `bet.spec.ts → bet_pre_rollback_match` (3, incl. `matched_noop_persists_even_when_sibling_bet_fails_funding_D30_5`), `win.spec.ts → win_pre_rollback_match`.
+
+Performance: one extra SELECT per bet/win action (N per batch). Chosen for clarity at current scale; batch into one `actionId = ANY(...)` only if the benchmark phase shows it matters.
+
+## Three-way action union (D32) — b5
+
+`ActionSchema = Type.Union([BetActionSchema, WinActionSchema, RollbackActionSchema])`. TypeBox `Type.Union` emits JSON-Schema `anyOf`; the three branches are disjoint by their `action` literal and each is `additionalProperties:false`. Under the project's Ajv config (`removeAdditional:false, coerceTypes:false, allErrors:false`) a valid action matches exactly one branch and any unknown field/type fails all three → **HTTP 400** at the boundary. No Ajv `discriminator`/`oneOf` keyword is needed — the proven 2-way-union mechanism (b3/b4: `win_extra_field`, `mixed_batch_with_unknown_action_type`) extends unchanged to 3 disjoint members. The `rollback` schema has no `finished` field (D31 — rollbacks are terminal). Route maps the validated wire shape to internal `Action`; the bet branch keeps the conditional `...(a.finished !== undefined ? { finished: a.finished } : {})` spread to respect `exactOptionalPropertyTypes` (absent key ≠ present-undefined).
 
 ## Database access
 
@@ -27,6 +116,27 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 - `src/db/client.ts` exports `Db = NodePgDatabase` and `makeDb({ connectionString, max?, min? }): { db, pool }` — used by both the Fastify db plugin and standalone scripts (seed, runner, benchmark).
 - `src/plugins/db.ts` is `fp`-wrapped, async; on register it (a) constructs the pool via `makeDb`, (b) issues `SELECT 1` to fail fast on bad credentials/host, (c) decorates `fastify.db` and `fastify.pool`, (d) registers an `onClose` hook that calls `pool.end()`.
 - Repositories: pure functions taking `db: Db` as their first arg; return plain TS objects (never raw Drizzle row types) so service/test code never depends on Drizzle internals.
+- Schema integrity: composite FK `actions(user_id, currency) → accounts(user_id, currency)` enforces D2/D3 at the DB layer. Any attempt to insert an action for a non-existent account fails at the boundary before the service can corrupt audit history.
+
+## Test user isolation
+
+- Acceptance scenarios A–J use the spec's canonical `8|USDT|USD` / USD / 74322001 account. They verify spec compliance and MUST not be parameterised.
+- All non-acceptance tests (validation matrix, edge cases, error paths, concurrency probes, dedupe, routing, BigInt overflow) seed their OWN isolated user via `resetDbForTest({ accountsToSeed: [{...}] })`. Pattern: at the top of each `describe` block, declare `const TEST_USER = \`<describe-name>-${Date.now()}\`` (or a `let probeUser` for tests that need a fresh user per test); per-describe `beforeEach`/`afterEach` for app lifecycle.
+- Rationale: validation-test failures should signal validation bugs, not seed drift. Acceptance failures should signal spec-compliance bugs. Isolating users separates those failure modes cleanly. The pre-b4.1 setup had every non-acceptance test mutating or asserting against the canonical row, which made debugging confusing whenever a seed-related change rippled.
+- Tests that NEED no seed (unknown-user lookups, routing-only checks) pass `accountsToSeed: []` — `resetDbForTest` truncates both tables and seeds nothing.
+- Tests that need MULTIPLE accounts (e.g., canonical seed AND a low-balance probe) pass both to `accountsToSeed`. Concurrency probes use `\`probe-<scope>-${Date.now()}-${Math.floor(Math.random()*1e6)}\`` to avoid collisions between rapid re-runs.
+- File parallelism stays off (see [[bugs#BUG-5]]); isolation removes the SHARED-ROW race, but the cost of running 6 spec files serially (~4s) is negligible.
+
+## Test database isolation
+
+- Tests use a SEPARATE Postgres instance from dev/prod — `db_test` service in docker-compose, host port **5434**, database **`yeet_test`**, ephemeral `tmpfs` volume.
+- The env var `DATABASE_URL_TEST` points at the test DB; `DATABASE_URL` points at the dev DB. Production sets `DATABASE_URL` to the production DB.
+- Tests resolve the test URL EXPLICITLY via `testDatabaseUrl()` (from `test/fixtures/db-reset.ts`). Every integration test reads `process.env.DATABASE_URL_TEST` directly and passes it to `resetDbForTest({ databaseUrl })` and `buildApp({ db: { databaseUrl } })`. There is NO process-wide redirect of `DATABASE_URL`.
+- `test/global-setup.ts` (vitest `globalSetup`) runs once per suite: validates `DATABASE_URL_TEST` exists + looks like a test target, then applies pending migrations to the test DB. No manual `npm run db:migrate:test` needed before `npm test`. This is the ONLY env validation point — there is no per-file setup file.
+- `resetDbForTest` has a defense-in-depth guard: refuses unless the URL looks local + contains `_test`. The signature requires `databaseUrl` explicitly — no ambient env reads inside the fixture.
+- `resetDbForTest` truncates BOTH `actions` AND `accounts`, then plain-INSERTs the seed accounts. No `onConflictDoUpdate` (the table is empty after truncate). Guarantees every test starts with zero leftover state — no `probe-*` or `nobody-*` rows accumulate across runs.
+- Both schemas (dev + test) must stay in sync. After `drizzle-kit generate`, run BOTH `npm run db:migrate` (dev) AND `npm run db:migrate:test` (test). global-setup re-applies on every run as a safety net.
+- Rationale: explicit > implicit. A reader of a test file sees the URL being passed; no magic redirect to track. The cost of TRUNCATE against prod is catastrophic, so triple isolation stays (separate container, separate URL, fixture refuses by default).
 
 ## Error handler
 
@@ -37,6 +147,7 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
   - `instanceof DomainError` → `{ code, message }` with HTTP status from `httpStatusForCode(code)`: 100→400, 103→404, 200/201/202→422
   - everything else → `reply.send(err)` (Fastify default 5xx/4xx envelope)
 - `httpStatusForCode` lives in the same plugin and switches on the values from `models/errors.ts`'s `ErrorCode` frozen object. Use an exhaustive `switch` with a `never` guard — TypeScript will fail at compile time if a new `ErrorCode` is added without mapping, preventing silent 500s.
+- Within-request duplicate `action_id` is caught at the route layer (`src/routes/process.route.ts`) BEFORE the service runs. Throws `DuplicateActionIdError` (code 200 / HTTP 422) — see [[decisions#D20]]. Service stays focused on atomic batches of distinct actions; route-layer dedupe keeps the contract clean. Cross-request idempotency arrives in b6.
 
 ## BigInt reply serializer
 
@@ -58,14 +169,7 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 - TS: BigInt throughout services + models
 - JSON response: custom serializer in `src/lib/bigint-json.ts` at the response boundary
 - Aggregation: SQL `SUM(...)`, not `json_agg` + JS reduce (precision loss bug)
-
-## Error handling
-
-- Domain errors are typed classes with a `.code` field matching D5 in decisions.md
-- `src/plugins/error-handler.ts` maps these to HTTP responses
-- Transport errors (400 validation, 403 auth) handled by Fastify directly
-- Domain error response: `{ code: number, message: string }`
-- Auth failure response: empty body, HTTP 403
+- Wire-side `Amount` schemas use `Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })` — anything beyond `2^53 - 1` loses precision in `JSON.parse` and would silently miscalculate the funds check.
 
 ## Routes (thin)
 
@@ -139,3 +243,15 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 - DB columns: snake_case
 - TS types: PascalCase, singular (`Account`, `Action`)
 - Error codes: integer constants in a frozen object
+
+## Boundary observability for unit tests
+
+When a service's contract is "do NOT call helper X in scenario Y", the service must enforce that at its OWN call site — never rely on the helper's internal short-circuit. A unit test's mocked helper (`vi.fn()`) does not replicate the real helper's "early return on empty/no-op" logic, so calling `helper(emptyOrNoop)` from the service still registers as a spy invocation and fails `expect(mock).not.toHaveBeenCalled()`.
+
+Example: `wallet.service.ts` wraps the rollback transition in `if (applies.length > 0) await markRolledBack(tx, …)`. The repo's own `if (actionIds.length === 0) return` makes the guard redundant in production, but the service-level guard makes "no rollback transition happened" assertable in the unit tests' reject paths (201/202/D28). See [[bugs#BUG-8]].
+
+Rule of thumb: anywhere a unit test asserts a boundary fn was NOT called, the service owns that guard — not the mock, not the real fn's internal early-return.
+
+## Structured-envelope discipline (every error is `{code,message}` except 403)
+
+Every error the API emits MUST go through the consolidated `setErrorHandler` as a `DomainError` → `{code,message}` at the mapped HTTP status. The ONLY deliberate exception is HMAC-auth failure (403, empty body — spec contract, [[bugs#BUG-1]]). Raw `Error & {statusCode}` thrown from a route or a content-type parser falls through to Fastify's default envelope (`{statusCode,error,message}`) — an inconsistency ([[bugs#BUG-6]] class). b5.1 closed the sum-overflow (204, [[decisions#D34]]) and 415 (205, [[decisions#D35]]) leaks. Content-type-parser errors DO route through `setErrorHandler` (pass a `DomainError` to the parser's `done` callback). Known remaining gap: the `application/json` "Invalid JSON" path ([[bugs#BUG-9]], [[decisions#D36]]) — deferred, tracked. When adding any new failure path, throw/`done(...)` a `DomainError` subclass with a reserved `ErrorCode`; the `httpStatusForCode` exhaustive `never` guard then compile-forces a status mapping.

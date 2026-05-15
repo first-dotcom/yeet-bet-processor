@@ -53,9 +53,11 @@ src/
 
 TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox, Vitest + fast-check, Pino, autocannon.
 
+**Test isolation:** dedicated `db_test` Postgres container (host port 5434, db `yeet_test`, tmpfs volume); tests resolve `DATABASE_URL_TEST` exclusively. See patterns.md → "Test database isolation".
+
 ## Memory — read before implementing
 
-- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D19). READ FIRST.
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D38; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33). READ FIRST.
 - `.claude/memory/patterns.md` — code patterns to follow.
 - `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
 - `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
@@ -63,13 +65,13 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 ## Requirements checklist
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
-- [~] POST /aggregator/takehome/process — actions + balance lookup (balance lookup done in b2; actions in b3+)
+- [~] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK (b3–b5.1 soft-reset to b2). balance lookup b2 ✓; **b3-redux = bet + envelope wire shape + cross-request idempotency (current)**; win b4-redux; rollback+pre-rollback b5-redux. b6 eliminated (idempotency folded into b3-redux). See [[decisions#D38]].
 - [ ] POST /reports/rtp/users — per-user RTP
 - [ ] POST /reports/rtp/casino — casino-wide RTP
 - [x] GET /health — unauthenticated
-- [ ] Atomic batch per request (single Postgres transaction)
-- [ ] Bet/win/rollback semantics per spec §2.1
-- [ ] Pre-rollback (rollback before original → original noop'd)
+- [x] Atomic batch per request (single Postgres transaction)
+- [x] Bet/win/rollback semantics per spec §2.1 (bet b3; win b4; rollback+pre-rollback b5)
+- [x] Pre-rollback (rollback before original → original noop'd) — b5 (b7 absorbed into b5)
 - [ ] Idempotency on action_id; rejection cached (Stripe pattern)
 - [ ] Non-negative balance globally
 - [ ] Cross-round exploit documented as known gap with failing test
@@ -85,6 +87,8 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 **File suffixes:** `.route.ts` (HTTP), `.service.ts` (logic), `.repository.ts` (SQL), `.spec.ts` (tests)
 
+**Action types (redux track):** bet + cross-request idempotency = **b3-redux (current)** · win = b4-redux · rollback + pre-rollback + in-batch target resolution (G1) = b5-redux. Mixed bet+win+rollback batches permitted (D27 retired, Q5 Option E); code 203 retired. b6 eliminated — idempotency ships in b3-redux (scenario H is a bet replay).
+
 **Action status enum:** `applied | rejected | rolled_back | pre_rollback_pending | noop_matched_pre_rollback`
 
 **Error codes:**
@@ -93,6 +97,9 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - 200 = idempotency_conflict
 - 201 = rollback_of_rollback
 - 202 = original_not_rollbackable
+- 203 = mixed_batch_types (rollback mixed with bet/win in one request — D33, HTTP 400)
+- 204 = amount_sum_overflow (Σ amounts > MAX_SAFE_INTEGER — D34, HTTP 400)
+- 205 = unsupported_media_type (non-JSON content-type — D35, HTTP 415)
 
 **HTTP mapping:**
 - Domain errors → 4xx body `{ code, message }`

@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:migrate:test": "tsx scripts/migrate-test.ts",
     "db:push": "drizzle-kit push",
     "seed": "tsx scripts/seed.ts",
     "runner": "tsx scripts/runner.ts",

@@ -1,6 +1,6 @@
 # Yeet Bet Processor
 
-Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, wins, rollbacks, idempotency, and balance lookups under HMAC-SHA256 authentication. Separate endpoints serve RTP (return-to-player) reports.
+Production-style bet processor for casino aggregator integration. Single endpoint `/aggregator/takehome/process` handles bets, cross-request idempotency, and balance lookups under HMAC-SHA256 authentication (**b3-redux** current; wins = b4-redux, rollbacks + pre-rollback = b5-redux). Separate endpoints serve RTP (return-to-player) reports.
 
 ## Quick start
 
@@ -68,49 +68,62 @@ Implementation:
 - Authorization header redacted from logs
 - Any auth failure → HTTP 403 empty body
 
+## Wire shape
+
+`game`, `game_id`, and `finished` are **envelope-level** (per request), not per-action. A
+request with `actions` requires all three; a request with no `actions` is a balance lookup
+(`{ user_id, currency }` → `{ balance }`). `game_id` is an **opaque string** (reused across
+requests — not a UUID); `action_id` / `original_action_id` are UUIDs. A bet action is exactly
+`{ action: "bet", action_id, amount }`. Success response: `{ game_id, transactions: [{
+action_id, tx_id }], balance }`.
+
+This is the corrected spec §2.1 shape adopted by the wire-shape correction track — full
+rationale and the Q1–Q7 / Q4×Q5 lock in `.claude/memory/decisions.md#D38` (which supersedes
+parts of D21/D25/D27/D28/D30/D31/D33).
+
 ## Error codes
 
-Domain errors return HTTP 4xx with body `{ code, message }`:
+Domain errors return a `{ code, message }` body:
 
-| Code | Meaning |
-|---|---|
-| 100 | Insufficient funds |
-| 103 | Account not found (unknown user_id / currency) |
-| 200 | Idempotency conflict (same action_id, different payload) |
-| 201 | Cannot roll back a rollback |
-| 202 | Original action not eligible for rollback |
+| Code | Meaning | HTTP |
+|---|---|---|
+| 100 | Insufficient funds (also returned for a replay of a cached rejection) | 400 |
+| 103 | Account not found (unknown user_id / currency) | 404 |
+| 200 | Idempotency conflict — replayed `action_id` with a different payload, or a within-request duplicate `action_id` | 422 |
+| 204 | Sum of action amounts exceeds `MAX_SAFE_INTEGER` | 400 |
+| 205 | Unsupported media type (non-JSON content-type) | 415 |
+
+Codes **201 / 202** (rollback errors) are reserved for b5-redux and not yet active. Code
+**203** (mixed-batch) is **retired** — mixed bet/win/rollback batches are permitted per spec
+§2.1 (`decisions.md#D38`, Q5 Option E).
 
 HTTP-level:
 - 400: malformed JSON / validation
-- 403: HMAC auth failed
+- 403: HMAC auth failed (empty body)
 - 500: unexpected internal error
 
 ## Acceptance scenarios
 
-Scenarios A–J from the spec are implemented and tested. Scenario K is omitted (spec typo — not defined). Each scenario has a corresponding integration test.
+b3-redux implements and tests scenarios **A, B, C, E, H**. D/F (win) arrive in b4-redux;
+G/I/J (rollback / pre-rollback) in b5-redux. Scenario K is omitted (spec typo — not defined).
 
-| Scenario | Behavior |
-|---|---|
-| A | Missing Authorization → 403 |
-| B | Balance lookup |
-| C | Single bet decreases balance |
-| D | Bet + win in one call |
-| E | Bet > balance → code 100 |
-| F | Bet then win, separate calls |
-| G | Bet then rollback restores balance |
-| H | Replay returns original tx_id (idempotency) |
-| I | Pre-rollback noops a later matching bet |
-| J | Two pre-rollbacks noop a later bet + win |
+| Scenario | Behavior | Status |
+|---|---|---|
+| A | Missing Authorization → 403 | ✅ b3-redux |
+| B | Balance lookup | ✅ b3-redux |
+| C | Single bet decreases balance | ✅ b3-redux |
+| E | Bet > balance → code 100 | ✅ b3-redux |
+| H | Replay returns original tx_id (idempotency) | ✅ b3-redux |
+| D | Bet + win in one call | ⏳ b4-redux |
+| F | Bet then win, separate calls | ⏳ b4-redux |
+| G | Bet then rollback restores balance | ⏳ b5-redux |
+| I | Pre-rollback noops a later matching bet | ⏳ b5-redux |
+| J | Two pre-rollbacks noop a later bet + win | ⏳ b5-redux |
 
 ## Assumptions
 
-### Pre-rollback rollback semantics — Story 1 (spec-literal)
-
-Each action's rollback is handled independently per `action_id`. This implementation does NOT prevent the cross-round exploit where a player could bet → roll back the bet → claim a win on the same `game_id` across separate requests, effectively creating money.
-
-This is a deliberate choice consistent with the wallet/provider trust boundary observed in real casino aggregators (Hub88, EveryMatrix, SoftSwiss). The aggregator processes what the trusted upstream sends; cross-round reconciliation is a wallet-level concern, not a per-request one.
-
-A failing test `test/integration/known-gap.spec.ts` demonstrates this gap as documented behavior — intentional, not a bug. Full reasoning in `.claude/memory/decisions.md#D1`.
+> Rollback / pre-rollback semantics and the cross-round-exploit known-gap (D1) land with
+> b5-redux. They are intentionally not described here while rollback is unimplemented.
 
 ### Other assumptions
 
