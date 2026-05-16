@@ -1,0 +1,11 @@
+-- D44 §13 — RTP partial COVERING index. The `INCLUDE (...)` clause is
+-- hand-added: drizzle-orm 0.44's IndexBuilder has no `.include()`
+-- (pg-core/indexes.d.ts), so drizzle-kit generated this line WITHOUT it.
+-- INCLUDE is invisible to drizzle's snapshot model, so this curated edit
+-- does NOT cause `drizzle-kit generate` drift (it stays "No schema changes")
+-- — same curated-SQL discipline as 0001_amount_check.sql (D43 sub-4).
+-- Leads with the keyset/GROUP BY tuple (user_id, currency) → no sort step;
+-- created_at filtered per tuple; partial predicate prunes
+-- pre_rollback_pending / noop_matched_pre_rollback / action_type='rollback'
+-- rows; INCLUDE covers the aggregate payload to cut heap traffic.
+CREATE INDEX "actions_rtp_idx" ON "actions" USING btree ("user_id","currency","created_at") INCLUDE ("action_type","status","amount","game_id") WHERE "status" IN ('applied', 'rolled_back') AND "action_type" IN ('bet', 'win');

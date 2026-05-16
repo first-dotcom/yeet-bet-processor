@@ -78,11 +78,55 @@ resolved exclusively) is in `.claude/memory/patterns.md`.
 The RTP game runner ships in **phase f** — no `runner` script exists yet.
 See `.claude/memory/decisions.md#D19` for the methodology.
 
-## Run RTP reports
+## RTP reports
 
-The RTP report endpoints (`POST /reports/rtp/users`, `POST
-/reports/rtp/casino`) ship in **phase e**. Scale strategy is tracked in
-`.claude/memory/decisions.md#D37`.
+Two HMAC-authenticated POST endpoints (`.claude/memory/decisions.md#D44`);
+bodies are HMAC-signed exactly like `/process`. `from`/`to` are ISO-8601 with a
+**mandatory explicit offset** (`Z` or `±HH:MM`); the window is half-open
+`[from, to)`, capped at `RTP_MAX_RANGE_DAYS` (default 90).
+
+**`POST /reports/rtp/users`** — per-user RTP, keyset-paginated. Optional
+`currency`, `user_ids` (≤100), `cursor` (opaque, position-only), `limit`
+(1–100, default 50):
+
+```json
+{ "from": "2026-03-01T00:00:00Z", "to": "2026-03-08T00:00:00Z",
+  "currency": "USD", "user_ids": ["u1","u2"], "limit": 50 }
+```
+```json
+{ "items": [ { "user_id": "u1", "currency": "USD", "rounds": 12,
+  "total_bet": 1200, "total_win": 1140, "rtp": 0.95,
+  "rolled_back_bet_total": 0, "rolled_back_win_total": 0 } ],
+  "next_cursor": "<opaque|null>" }
+```
+
+**`POST /reports/rtp/casino`** — same row shape **minus `user_id`**, one row
+per currency, aggregated. Body is `{ from, to, currency? }` (no
+pagination); `next_cursor` is always `null` (envelope parity).
+
+Both: `rtp` is `null` when there are no applied bets in the window;
+rolled-back bets/wins are excluded from `total_*` and surfaced separately in
+`rolled_back_*_total`; casino `rounds = COUNT(DISTINCT (user_id, game_id))`.
+A bad / over-cap / unparseable / impossible-calendar window →
+`400 { code: 206 }`; a malformed cursor → `400`.
+
+### Why the RTP query looks the way it does (spec §6)
+
+The per-row aggregate is a **single-pass** query using PostgreSQL `FILTER`:
+
+- **FILTERed aggregates** compute applied/rolled-back bet & win sums plus the
+  distinct-round count in ONE table pass instead of four correlated scans.
+- **SQL-side `rtp`** — `ROUND(SUM(win) / NULLIF(SUM(bet), 0), 4)` — keeps the
+  ratio exact (`SUM(bigint)` is `numeric` in PG; no `bigint → double` loss)
+  and makes `NULLIF` yield the spec's `null`-on-zero-denominator for free.
+- **`actions_rtp_idx`** — a partial covering index `(user_id, currency,
+  created_at) INCLUDE (action_type, status, amount, game_id) WHERE status IN
+  ('applied','rolled_back') AND action_type IN ('bet','win')` — leads with the
+  keyset / `GROUP BY` tuple (no sort step), prunes irrelevant rows, and covers
+  the aggregate payload. (drizzle-orm 0.44 can't model `INCLUDE`, so that
+  clause is hand-curated in `0002_rtp_index.sql`; schema.ts stays canonical
+  for everything drizzle can model.) Scale rationale + partitioning/rollup
+  escalation: `.claude/memory/decisions.md#D37`/`#D44`.
 
 ## Architecture
 
@@ -159,10 +203,12 @@ Domain errors return a `{ code, message }` body:
 | 202 | Original action is not in a rollback-able state (rejected / already rolled back / pending pre-rollback / noop-matched target, or cross-account scope mismatch — single generic message, no sub-case oracle) | 422 |
 | 204 | Sum of action amounts OR resulting balance exceeds `MAX_SAFE_INTEGER` (route-layer sum guard + service-side pre-write balance-range guard per D39) | 400 |
 | 205 | Unsupported media type (non-JSON content-type) | 415 |
+| 206 | Invalid RTP time range — `from ≥ to`, span > `RTP_MAX_RANGE_DAYS`, or an unparseable / impossible-calendar `from`/`to` (single generic message, no sub-case oracle) | 400 |
 
 Codes **201 / 202** are active as of b5-redux (`decisions.md#D40`). Code **203**
 (mixed-batch) is **retired** — mixed bet/win/rollback batches are permitted per spec
-§2.1 (`decisions.md#D38`, Q5 Option E).
+§2.1 (`decisions.md#D38`, Q5 Option E). Code **206** is active as of phase e
+(`decisions.md#D44`).
 
 HTTP-level:
 - 400: malformed JSON / validation
@@ -261,6 +307,8 @@ host-vs-container split below is deliberate.
   - The report is **consistent within a page, not transactional across pages** — concurrent writes may surface on a later page.
   - **Currency filter is case-sensitive** — send currency exactly as stored (the spec uses `USD`); parity with `/process` (no normalization there either).
   - A requested-but-inactive user (`user_ids=[X]` with no in-window activity) is **omitted** from the response (no synthesized zero-row).
+  - **Calendar dates are strictly validated** — `2026-02-30`, `2026-04-31`, `2025-02-29` (non-leap) are rejected `400 {code:206}`. V8 `new Date()` silently rolls these over, so a regex-and-`NaN`-only check is insufficient; a leap-year-aware field check enforces it (`decisions.md#D44 §5`).
+  - `user_ids` filter accepts at most **100** entries per request (D42 unbounded-array parity); over-cap → validation `400`.
 
 ## Limitations
 

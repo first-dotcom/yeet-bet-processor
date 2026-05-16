@@ -471,4 +471,46 @@ describe('rtp_users_large_values', () => {
       rounds: 1,
     })
   })
+
+  test('sum_exactly_max_safe_integer_renders', async () => {
+    // Boundary: a single-row sum == Number.MAX_SAFE_INTEGER is in-range
+    // (the bigint serializer rejects only values OUTSIDE the safe range).
+    const max = 9_007_199_254_740_991n
+    await boot([acct('u1')], [bet('u1', 'g1', max, IN), win('u1', 'g1', max, IN)])
+    const res = await call({ from: FROM, to: TO })
+    expect(res.statusCode).toBe(200)
+    const { items } = parse(res.body)
+    expect(items[0]).toMatchObject({
+      total_bet: 9_007_199_254_740_991,
+      total_win: 9_007_199_254_740_991,
+      rtp: 1,
+    })
+  })
+})
+
+// ───────────── cross-page consistency (P7 — D44 §11 documented) ──────────────
+//
+// The report is consistent within a page, NOT transactional across pages: a
+// row inserted between page reads that sorts AFTER the cursor position DOES
+// appear on a later page. This locks the documented (not-a-bug) behavior.
+
+describe('rtp_users_cross_page_concurrency', () => {
+  test('row_inserted_after_cursor_appears_on_next_page', async () => {
+    // cpd's account is seeded up front (FK), but its action lands only
+    // between page 1 and page 2 — a concurrent write after the cursor.
+    await boot(
+      [acct('cpa'), acct('cpb'), acct('cpc'), acct('cpd')],
+      [bet('cpa', 'ga', 100n, IN), bet('cpb', 'gb', 100n, IN), bet('cpc', 'gc', 100n, IN)],
+    )
+    const p1 = parse((await call({ from: FROM, to: TO, limit: 2 })).body)
+    expect(p1.items.map((i) => i.user_id)).toEqual(['cpa', 'cpb'])
+    expect(p1.next_cursor).not.toBeNull()
+
+    await seedActions(TEST_DB_URL, [bet('cpd', 'gd', 100n, IN)])
+
+    const p2 = parse((await call({ from: FROM, to: TO, limit: 2, cursor: p1.next_cursor })).body)
+    // cpd (inserted mid-pagination, sorts after the cursor) surfaces here —
+    // documented per-page-not-snapshot semantics, not a bug.
+    expect(p2.items.map((i) => i.user_id)).toEqual(['cpc', 'cpd'])
+  })
 })

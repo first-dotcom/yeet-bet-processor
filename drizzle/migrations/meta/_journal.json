@@ -15,6 +15,13 @@
       "when": 1778886805879,
       "tag": "0001_amount_check",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1778937213348,
+      "tag": "0002_rtp_index",
+      "breakpoints": true
     }
   ]
 }

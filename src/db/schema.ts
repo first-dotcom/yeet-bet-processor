@@ -71,6 +71,17 @@ export const actions = pgTable(
     // RTP query prep (D6/D37): COUNT(DISTINCT game_id) WHERE bet AND applied
     // in a created_at window.
     index('actions_action_type_status_created_idx').on(t.actionType, t.status, t.createdAt),
+    // D44 §13 — RTP partial COVERING index. drizzle-orm 0.44's IndexBuilder
+    // exposes no `.include()` (pg-core/indexes.d.ts: only concurrently/with/
+    // where), so the `INCLUDE (action_type, status, amount, game_id)` clause
+    // is hand-added in 0002_rtp_index.sql and intentionally NOT modeled here.
+    // schema.ts stays canonical for everything drizzle CAN model (name,
+    // columns, partial predicate) so `drizzle-kit generate` stays drift-free;
+    // INCLUDE is invisible to drizzle's model and never re-emitted. Same
+    // curated-migration-SQL discipline as 0001_amount_check.sql (D43 sub-4).
+    index('actions_rtp_idx')
+      .on(t.userId, t.currency, t.createdAt)
+      .where(sql`"status" IN ('applied', 'rolled_back') AND "action_type" IN ('bet', 'win')`),
     // CHECK constraints (audit-1 FIX 4): declared here so schema.ts is the
     // single source of truth and future `drizzle-kit generate` runs do not
     // silently drop them. The first two predicates match 0000_initial.sql

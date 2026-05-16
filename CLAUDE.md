@@ -66,8 +66,8 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
 - [x] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK complete. balance lookup b2 ✓; bet + envelope + cross-request idempotency b3-redux ✓; win + balance-range guard + `finished` optional b4-redux ✓; **rollback + pre-rollback + in-batch G1 = b5-redux ✓ (all spec scenarios A–J implemented)**. b6 eliminated. See [[decisions#D38]], [[decisions#D39]], [[decisions#D40]].
-- [ ] POST /reports/rtp/users — per-user RTP (D44 design locked; phase e impl pending)
-- [ ] POST /reports/rtp/casino — casino-wide RTP (D44 design locked; phase e impl pending)
+- [x] POST /reports/rtp/users — per-user RTP (phase e — D44; keyset cursor, currency/user_ids filters)
+- [x] POST /reports/rtp/casino — casino-wide RTP (phase e — D44; one row per currency, no pagination)
 - [x] GET /health — unauthenticated
 - [x] Atomic batch per request (single Postgres transaction)
 - [x] Bet/win/rollback semantics per spec §2.1 (bet b3; win b4; rollback+pre-rollback b5)
@@ -75,9 +75,9 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - [x] Idempotency on action_id; rejection cached (Stripe pattern) — b3-redux (bet) / b4 (win) / b5-redux (rollback, action-type-discriminated identity tuple)
 - [ ] Non-negative balance globally
 - [x] Cross-round exploit documented as known gap with failing test (test/integration/process.spec.ts → d1_cross_round_exploit_documented_as_known_gap)
-- [ ] RTP excludes rolled-back from sums; rolled-back tracked separately (D44 §9 — design locked)
-- [ ] T8: rounds = unique game_ids with ≥1 surviving applied bet (D44 §8 — per-user + casino `(user_id,game_id)` variant)
-- [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE; next: phase E (RTP).**
+- [x] RTP excludes rolled-back from sums; rolled-back tracked separately (phase e — D44 §9)
+- [x] T8: rounds = unique game_ids with ≥1 surviving applied bet (phase e — D44 §8; casino = `COUNT(DISTINCT (user_id,game_id))`)
+- [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE. Phase E (RTP) DONE — both report endpoints, `actions_rtp_idx` (0002). Next: phase d (security) / phase f (runner + benchmark).**
 - [x] Seed script creates accounts — `scripts/seed.ts`: 10k `seed-user-{i}` USD @ 1,000,000 + acceptance account; idempotent + `--fresh` (phase C)
 - [ ] RTP runner ~95%, ±1% tolerance
 - [ ] Performance: p99 < 100ms process, ≥ 3000 req/s
