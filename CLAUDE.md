@@ -57,7 +57,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 ## Memory — read before implementing
 
-- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D43; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship; D41 = Docker + seed tooling, phase c — closes D15; D42 = `actions` maxItems:100 cap; D43 = pre-phase-e audit cycle (audits 1–4) — UUID normalization, pool resilience, schema-CHECK canonical source, in-tx-throw discipline, in-batch rollback-of-rollback fix, 5xx scrub, Ajv fail-loud parity, envelope-surface enumeration; closes BUG-10..13, partially closes D18). READ FIRST.
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D44; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship; D41 = Docker + seed tooling, phase c — closes D15; D42 = `actions` maxItems:100 cap; D43 = pre-phase-e audit cycle (audits 1–4) — UUID normalization, pool resilience, schema-CHECK canonical source, in-tx-throw discipline, in-batch rollback-of-rollback fix, 5xx scrub, Ajv fail-loud parity, envelope-surface enumeration; closes BUG-10..13, partially closes D18; **D44** = RTP report endpoints — locks phase e: half-open `[from,to)` window, 90d cap (`RTP_MAX_RANGE_DAYS`), position-only keyset cursor `(user_id,currency)`, SQL-computed `rtp` (ROUND/NULLIF), casino rounds = COUNT(DISTINCT (user_id,game_id)), new ErrorCode 206 + `actions_rtp_idx`; closes D37). READ FIRST.
 - `.claude/memory/patterns.md` — code patterns to follow.
 - `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
 - `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
@@ -66,8 +66,8 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
 - [x] POST /aggregator/takehome/process — WIRE-SHAPE CORRECTION TRACK complete. balance lookup b2 ✓; bet + envelope + cross-request idempotency b3-redux ✓; win + balance-range guard + `finished` optional b4-redux ✓; **rollback + pre-rollback + in-batch G1 = b5-redux ✓ (all spec scenarios A–J implemented)**. b6 eliminated. See [[decisions#D38]], [[decisions#D39]], [[decisions#D40]].
-- [ ] POST /reports/rtp/users — per-user RTP
-- [ ] POST /reports/rtp/casino — casino-wide RTP
+- [ ] POST /reports/rtp/users — per-user RTP (D44 design locked; phase e impl pending)
+- [ ] POST /reports/rtp/casino — casino-wide RTP (D44 design locked; phase e impl pending)
 - [x] GET /health — unauthenticated
 - [x] Atomic batch per request (single Postgres transaction)
 - [x] Bet/win/rollback semantics per spec §2.1 (bet b3; win b4; rollback+pre-rollback b5)
@@ -75,8 +75,8 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - [x] Idempotency on action_id; rejection cached (Stripe pattern) — b3-redux (bet) / b4 (win) / b5-redux (rollback, action-type-discriminated identity tuple)
 - [ ] Non-negative balance globally
 - [x] Cross-round exploit documented as known gap with failing test (test/integration/process.spec.ts → d1_cross_round_exploit_documented_as_known_gap)
-- [ ] RTP excludes rolled-back from sums; rolled-back tracked separately
-- [ ] T8: rounds = unique game_ids with ≥1 surviving applied bet
+- [ ] RTP excludes rolled-back from sums; rolled-back tracked separately (D44 §9 — design locked)
+- [ ] T8: rounds = unique game_ids with ≥1 surviving applied bet (D44 §8 — per-user + casino `(user_id,game_id)` variant)
 - [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE; next: phase E (RTP).**
 - [x] Seed script creates accounts — `scripts/seed.ts`: 10k `seed-user-{i}` USD @ 1,000,000 + acceptance account; idempotent + `--fresh` (phase C)
 - [ ] RTP runner ~95%, ±1% tolerance
@@ -97,9 +97,10 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - 200 = idempotency_conflict
 - 201 = rollback_of_rollback
 - 202 = original_not_rollbackable
-- 203 = mixed_batch_types (rollback mixed with bet/win in one request — D33, HTTP 400)
-- 204 = amount_sum_overflow (Σ amounts > MAX_SAFE_INTEGER — D34, HTTP 400)
+- 203 = RETIRED (was mixed_batch_types — D33 retired by D38; mixed bet/win/rollback batches permitted)
+- 204 = amount_sum_overflow (Σ amounts or resulting balance > MAX_SAFE_INTEGER — D34/D39, HTTP 400)
 - 205 = unsupported_media_type (non-JSON content-type — D35, HTTP 415)
+- 206 = invalid_time_range (RTP from≥to, range > RTP_MAX_RANGE_DAYS, or unparseable from/to — D44, HTTP 400)
 
 **HTTP mapping:**
 - Domain errors → 4xx body `{ code, message }`

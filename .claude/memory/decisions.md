@@ -731,4 +731,86 @@ Closes [[decisions#D15]] (Dockerfile + `app:` compose service deferred until the
 
 Files materially touched across the cycle: `routes/process.route.ts` (UUID normalize at ingest), `services/wallet.service.ts` (in-tx throws → `TxCommitted`; `classifyRollback` in-batch self-registration; dead-guard removal), `db/client.ts` (pool error handler + timeouts), `db/schema.ts` (CHECK constraints), `plugins/error-handler.ts` (5xx scrub), `plugins/hmac.ts` (lowercase-hex comment, no behavior change), `schemas/process.ts` (`maxItems:100` + `game`/`game_id` `maxLength`), `server.ts` (`useDefaults:false`), `config.ts` (`loadConfig` export + POOL_MIN≤MAX cross-check), `drizzle/migrations/0001_amount_check.sql` (new), `test/**` (~50 new tests across 13 spec files incl. new `error-handler.spec.ts` + `config.spec.ts`).
 
+---
+
+## D44. RTP report endpoints (phase e design — locks)
+
+**Context.** Spec §2.2 requires per-user and casino-wide RTP over a time window. Phase e implements both. This records the design, locked after a 12-question brainstorm + a self-check (5 SOUND / 4 RECONSIDER / 5 GAP) + user resolution of 3 final ambiguities. **Closes [[decisions#D37]]** (scale strategy: Option A direct aggregate + a new partial covering index `actions_rtp_idx`; partitioning / materialized rollup → production roadmap, the phase-f benchmark is the escalation gate). **Reaffirms [[decisions#D6]]** (rounds rule) and defines the casino variant. No source changed in the D44-recording turn — design only.
+
+**Load-bearing sub-decisions.**
+
+1. **Endpoints (reaffirms [[decisions#D4]]).** `POST /reports/rtp/users`, `POST /reports/rtp/casino`. HMAC is inherited from the global `hmacPlugin` `application/json` content-type parser — zero auth wiring; the `*` 415 catch-all and 403-empty-body contract apply automatically.
+
+2. **Input schemas.** Per-user `{ from, to, currency?, user_ids?, cursor?, limit? }`; casino `{ from, to, currency? }`. TypeBox objects, `additionalProperties:false`, **body-validation only** (a `response` schema would bypass the `stringifyWithBigInt` reply serializer for the bigint sums). `from`/`to` strict regex `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$` — mandatory `T`, mandatory explicit offset (naive timestamps rejected), optional 1–6-digit fractional seconds (PG microsecond precision), no ordinal/week/extended forms. `user_ids: Type.Array(UserId, { maxItems: 100 })` ([[decisions#D42]] parity). `cursor` opaque base64 with bounded `maxLength`, decoded inside try/catch (failure → 400, never 500). `limit: Type.Integer({ minimum:1, maximum:100 })`, default 50. **Dates + filters travel in the body on every request** (Flag 3) — the cursor carries position only (sub-decision 10).
+
+3. **Half-open window `[from, to)`** → `created_at >= $from AND created_at < $to`. Adjacent windows do not double-count boundary rows on sequential reports. With explicit-TZ-required input, `timestamptz` comparison is a pure instant compare — DST / leap-second agnostic.
+
+4. **Max range 90 days, config-driven.** New env `RTP_MAX_RANGE_DAYS` (default 90) in `config.ts` `EnvSchema` (validated `≥1`, same pattern as the pool timeouts). Bounds worst-case query cost; tunable per deployment.
+
+5. **Time-value validation — single error class at the route layer (Flag 2).** All three checks run at the route layer (parity with `DuplicateActionIdError` / `AmountSumOverflowError` — route-level pre-service domain guards): (a) `new Date(s).getTime()` + `Number.isNaN` (catches regex-valid but impossible dates, e.g. `2026-02-30`); (b) `from >= to`; (c) `(to − from) > RTP_MAX_RANGE_DAYS·86400 s`. Any failure → `InvalidTimeRangeError` → HTTP 400 `{ "code": 206, "message": "Invalid time range" }`. One throw site, one class, one generic message — no sub-case oracle ([[decisions#D5]]/[[decisions#D35]] discipline).
+
+6. **Output.** Per-user row `{ user_id, currency, rounds, total_bet, total_win, rtp, rolled_back_bet_total, rolled_back_win_total }`; casino row = same shape minus `user_id` (one row per currency). Envelope: per-user `{ items, next_cursor: string | null }`; casino `{ items, next_cursor: null }` (envelope parity; casino does not paginate). `rounds`/`total_bet`/`total_win`/`rolled_back_*_total` are bigint on the wire (BigInt serializer → JSON number); the repo maps Drizzle `SUM`/`COUNT` (returned as string|null) → bigint, with SQL `COALESCE(...,0)`. `rtp` is float8 (JSON number), 4 dp, or `null` when the denominator is 0.
+
+7. **`rtp` computed in SQL (not in the service).**
+```sql
+ROUND(
+  SUM(amount) FILTER (WHERE action_type='win' AND status='applied')
+  / NULLIF(SUM(amount) FILTER (WHERE action_type='bet' AND status='applied'), 0),
+  4
+)::float8 AS rtp
+```
+`SUM` over a `bigint` column is `numeric` in Postgres, so the division is exact (no bigint→double precision loss for the ratio); `NULLIF` yields the spec's `null`-on-zero for free; one clause replaces two service steps. README §6 "unconventional query, good reason" entry.
+
+8. **Rounds (reaffirms [[decisions#D6]]/T8).** Per-user `COUNT(DISTINCT game_id) FILTER (WHERE action_type='bet' AND status='applied')` in-window. Casino `COUNT(DISTINCT (user_id, game_id)) FILTER (WHERE action_type='bet' AND status='applied')` in-window — the `(user_id, game_id)` tuple is reuse-safe (`game_id` is opaque text) and equals the sum of per-user rounds by definition.
+
+9. **Rolled-back tracking.** The window keys on the **original bet/win row's `created_at`** — `markRolledBack` flips `status` only, never `created_at` (verified in `actions.repository.ts`). `rolled_back_bet_total = SUM(amount) FILTER (WHERE action_type='bet' AND status='rolled_back')` in-window; likewise `rolled_back_win_total` for `win`. `action_type='rollback'` rows are excluded from **both** `total_*` and `rolled_back_*_total` (their `action_type` is neither `bet` nor `win`) → no double-count. `pre_rollback_pending` / `noop_matched_pre_rollback` rows are excluded (status ∉ {applied, rolled_back}; pending `amount` is NULL anyway).
+
+10. **Pagination — cursor is POSITION ONLY (Flag 1, supersedes the C3 brainstorm wording).** Keyset cursor on the `(user_id, currency)` tuple — the natural `GROUP BY`/`ORDER BY` shape and the unique result key (duplicate/skip-safe). Cursor format: opaque base64-encoded JSON `{ "u": "<user_id>", "c": "<currency>" }`; server-controlled, client-opaque. Predicate: `WHERE (user_id, currency) > ($cu, $cc) AND created_at >= $from AND created_at < $to [AND currency = $currency] [AND user_id = ANY($user_ids)]`. `limit` max 100 / default 50. Sequential only (next-page); no skip-to-page-N (incompatible with keyset at billion-row scale — [[decisions#D19]]). Industry-standard: Stripe / GitHub / AWS / GraphQL-Relay all encode position, filters travel per request.
+
+11. **Cross-page consistency.** Consistent within a page, **not** transactional across pages — concurrent writes between page N and N+1 may surface on N+1 if they fall after the cursor position. Documented in README + patterns.md. Production roadmap: snapshot-isolated pagination (REPEATABLE READ across pages, or a snapshot id in the cursor).
+
+12. **Error code 206 INVALID_TIME_RANGE → HTTP 400.** New `InvalidTimeRangeError` (`src/models/errors.ts`), `ErrorCode.INVALID_TIME_RANGE = 206`; the `httpStatusForCode` exhaustive `switch`/`never` guard compile-forces the mapping. Consolidated [[decisions#D5]] grid (post-D44): 100→400, 103→404, 200→422, 201→422, 202→422, 204→400, 205→415, **206→400** [NEW] (203 retired — [[decisions#D38]]).
+
+13. **Index strategy — Option A + new partial index (closes [[decisions#D37]]).** Direct single-pass FILTERed aggregate; **no rollup table, no materialized view**. New phase-e partial covering index, **column order locked**:
+```sql
+CREATE INDEX actions_rtp_idx ON actions (user_id, currency, created_at)
+  INCLUDE (action_type, status, amount, game_id)
+  WHERE status IN ('applied','rolled_back') AND action_type IN ('bet','win');
+```
+Leads with the keyset/`GROUP BY` tuple (no sort step); `created_at` filtered per tuple; the partial predicate prunes `pre_rollback_pending` / `noop_matched_pre_rollback` / `action_type='rollback'` rows; `INCLUDE` covers the aggregate payload (cuts heap traffic). `COUNT(DISTINCT game_id)` still needs a per-group hash/sort — the irreducible cost the phase-f benchmark gates. The existing `actions_action_type_status_created_idx` is leading-column-only (not covering for this query) — superseded for RTP; keep-or-drop decided by phase-f. The casino query is an inherently full in-window aggregate (no seek path) — conscious phase-f deferral. D37 escalation if phase-f misses p99 < 200ms ([[decisions#D19]]): `created_at`-range partitioning (monthly) and/or a `rtp_*_summary` rollup — production roadmap, not built.
+
+14. **File layout (honors the authoritative CLAUDE.md layout).** New: `routes/rtp-users.route.ts`, `routes/rtp-casino.route.ts`, `services/rtp.service.ts`, `schemas/rtp.ts`, `drizzle/migrations/0002_rtp_index.sql`. **Extended, no new file**: `db/actions.repository.ts` gains `findRtpByUser` + `findRtpCasino` — RTP reads the `actions` table, so the one-file-per-table layer rule keeps it there; a `db/rtp.repository.ts` is **rejected** (not in the authoritative layout, violates one-file-per-table). Tests: `test/integration/rtp.spec.ts`, `test/unit/services/rtp.service.spec.ts`, new `test/fixtures/seedActions.ts`.
+
+15. **`seedActions` fixture contract.** Explicit `createdAt` per row (not `now()`); all 5 statuses; cross-user / cross-currency rows in one call; chunked bulk insert (~1000, `seed.ts` pattern); auto-generates valid UUID `action_id`s if absent; FK-safe (caller seeds parent `accounts`; fixture fails fast otherwise); CHECK-satisfying (`chk_action_amount_when_bet_win`, `chk_rollback_has_original_action_id`, `chk_amount_non_negative`).
+
+16. **Omit absent users (self-check P6 / C4).** `user_ids=[X]` with no in-window activity → X omitted (natural `GROUP BY`); no synthesized zero-row. README assumption.
+
+17. **Currency case-sensitive (self-check P8 / C5).** No normalization — parity with `/process` (which does not normalize currency either). Spec uses `USD` consistently. README: "send currency exactly as stored."
+
+18. **No caching / no idempotency.** RTP endpoints are reads — no `action_id`, no replay cache. ETag / `Cache-Control` documented as production roadmap, not implemented.
+
+**Alternatives rejected.**
+- Inclusive `[from, to]` window — double-counts boundary rows on sequential window queries.
+- No max-range cap — unbounded query cost / DoS vector.
+- Plain schema-400 for `from>=to` / over-cap — less precise than a domain code ([[decisions#D5]]/[[decisions#D34]]/[[decisions#D35]] discipline).
+- Global `COUNT(DISTINCT game_id)` for casino — under-counts a `game_id` reused across users.
+- Pre-aggregated `rtp_*_summary` rollup / materialized view now — premature; D37 escalation only if the phase-f benchmark fails.
+- `src/db/rtp.repository.ts` — violates one-file-per-table (CLAUDE.md authoritative layout).
+- `response` schema for RTP rows — bypasses `stringifyWithBigInt` for the bigint sums.
+- **Cursor encoding `(from, to, user_id, currency)`** (the C3 brainstorm lean) — deviates from the industry standard (Stripe/GitHub/AWS/GraphQL-Relay encode position only); §2.2 lists `from`/`to` as per-request input. Rejected for a position-only cursor + filters-in-body-every-request.
+- Offset/limit pagination — degrades at depth; not viable at billion-row scale ([[decisions#D19]]).
+- `rtp` in the service via `Number(win)/Number(bet)` — precision loss + a two-step null check; SQL `ROUND`/`NULLIF` strictly better.
+- Synthesized zero-rows for requested-but-inactive users — adds an `accounts` join; spec-silent; omission is the natural SQL behavior.
+- Currency `toUpperCase` normalization at ingest — drift from `/process`; surprising cross-endpoint case-sensitivity discrepancy.
+
+**Test strategy.** Spec-shaped per-user + casino correctness matrix (exact sums/rtp/rounds on seeded data; rolled-back excluded from `total_*` and surfaced in `rolled_back_*_total`; half-open boundary — at `from` included, at `to` excluded; empty window → `items:[]`; denominator-zero → `rtp:null`) plus filter / pagination / negative paths (currency case-sensitive + lowercase-vs-uppercase miss; `user_ids`; `user_ids`+cursor combined; cursor round-trip + page stitching; omitted requested-but-inactive user; cross-page concurrency semantics; casino multi-currency isolation — USD must not leak into a EUR row; near-`MAX_SAFE` in-range sum serialization) and the error matrix (`from>=to` / over-cap / impossible date → 400/206; malformed ISO → 400 schema; malformed cursor → 400 not 500; `limit>100` / `user_ids>100` → 400 schema; HMAC fail → 403, mostly inherited). Unit: cursor encode/decode round-trip + tamper, the route-layer time-value helper, repo string|null→bigint mapping. Absolute count tracked in `test-results.txt` only ([[decisions#D43]] sub-decision 13 — committed docs stay count-free). Isolated seeded users per patterns.md "Test user isolation".
+
+**Implementation (4 sequenced sub-commits — design only this turn).**
+1. `schemas/rtp.ts` + `ErrorCode 206` + `InvalidTimeRangeError` + `httpStatusForCode` mapping + `config.ts RTP_MAX_RANGE_DAYS` + `actions.repository.ts` `findRtpByUser`/`findRtpCasino` + `rtp.service.ts` (cursor codec, time-value helper, repo wiring) + unit tests.
+2. `POST /reports/rtp/users` + route-layer 206 throws + per-user integration tests.
+3. `POST /reports/rtp/casino` + casino integration tests.
+4. `drizzle/migrations/0002_rtp_index.sql` + `schema.ts` `actions_rtp_idx` + pagination/boundary/edge tests + `seedActions` fixture + README (API design, D6 rounds rule, the SQL-`rtp` "unconventional query" note, assumptions, limitations, roadmap).
+
+**Decisions touched.** [[decisions#D4]] (reaffirmed) · [[decisions#D5]] (grid +206→400) · [[decisions#D6]] (reaffirmed; casino variant) · [[decisions#D7]]/[[decisions#D8]] (N/A — reads) · [[decisions#D17]]/[[decisions#D24]] (HMAC auto-inherited) · [[decisions#D19]] (phase-f p99<200ms gate) · [[decisions#D26]] (cross-currency scope — reaffirmed via case-sensitive currency) · [[decisions#D37]] (**closed** — Option A + `actions_rtp_idx`; rollup as documented escalation) · [[decisions#D39]] (per-request balance overflow — orthogonal to the window-SUM limitation) · [[decisions#D42]] (`maxItems` cap — `user_ids` parity) · [[decisions#D43]] (Ajv fail-loud, `useDefaults:false` — RTP schemas inherit; the count-free-committed-docs rule is obeyed here).
+
 **Decisions touched (reaffirmed/extended — none of D1–D42 altered by D43):** [[decisions#D7]] (UUID global uniqueness — normalization is a wire-boundary transform, uniqueness invariant unaffected); [[decisions#D8]] (Stripe cached-rejection — now locked by a changed-state replay test); [[decisions#D17]] (HMAC in contentTypeParser — reaffirmed; charset proven); [[decisions#D24]] (HMAC-bypass closure — proven across more content-types/charset); [[decisions#D29]] (terminal rollback "no undo the undo" — extended to chain depth ≥3 and same-batch siblings); [[decisions#D30]]/D30.5 (pre-rollback + matched-noop survives funding fail — reaffirmed); [[decisions#D38]]/[[decisions#D40]] (rollback decision set — extended to in-batch rollback-of-rollback); [[decisions#D41]] (Docker — F2 `dotenv` move reaffirmed); [[decisions#D42]] (maxItems:100 — body-limit boundary corrected, sub-decision 9). Closes [[decisions#D18]] partially (example-locked invariants; fast-check still phase d/f).

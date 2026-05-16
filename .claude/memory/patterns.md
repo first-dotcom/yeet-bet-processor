@@ -260,3 +260,18 @@ Every error the API emits MUST go through the consolidated `setErrorHandler` as 
 - **unexpected 5xx** — any non-`DomainError`. The handler now **scrubs** `err.message` to a generic constant (audit-4 M2) so raw pg constraint/table names and `internal:` assertion strings never reach the client; the envelope *shape* stays Fastify-default (`{statusCode,error,message}`) but is leak-free. Real error logged at error level by Fastify.
 
 This whole set is a single [[bugs#BUG-9]]-class envelope-consistency item, deferred to **phase d** as one normalization pass (decide per-path: convert to `{code,message}` vs. document the Fastify-default as intentional). The 5xx **message scrub** is *not* deferred — it shipped in audit-4 M2 because it is an info-leak, distinct from the envelope-shape question. When adding any new *domain* failure path, throw/`done(...)` a `DomainError` subclass with a reserved `ErrorCode`; the `httpStatusForCode` exhaustive `never` guard then compile-forces a status mapping.
+
+---
+
+## RTP report endpoints (phase e — [[decisions#D44]])
+
+Read-only aggregate endpoints. Follow these:
+
+- **Position-only keyset cursor.** The cursor encodes ONLY the keyset position — `(user_id, currency)`, base64-JSON `{ "u", "c" }`, server-controlled/client-opaque. `from`/`to`/`currency`/`user_ids`/`limit` travel in the request body on EVERY page (Stripe/GitHub/AWS/GraphQL-Relay convention). Never encode filters in the cursor. Predicate: `WHERE (user_id, currency) > ($cu, $cc) AND created_at >= $from AND created_at < $to [AND …]`. Sequential next-page only; the `(user_id, currency)` GROUP-BY key is inherently duplicate/skip-safe.
+- **Time-value validation = route layer, single error class.** All time-value checks (`new Date()`+`Number.isNaN`, `from >= to`, range > `RTP_MAX_RANGE_DAYS`) run at the route layer BEFORE the service — parity with `DuplicateActionIdError`/`AmountSumOverflowError`. One throw site → `InvalidTimeRangeError` (code 206 → 400), one generic message, no sub-case oracle ([[decisions#D5]]/[[decisions#D35]]).
+- **`rtp` is computed in SQL, never in the service.** `ROUND(SUM(amount) FILTER (WHERE win∧applied) / NULLIF(SUM(amount) FILTER (WHERE bet∧applied), 0), 4)::float8`. `SUM(bigint)` is `numeric` in PG → exact ratio; `NULLIF` gives the spec's `null`-on-zero for free. No `Number(bigint)/Number(bigint)` two-step.
+- **Half-open window `[from, to)`.** `created_at >= $from AND created_at < $to`. `from`/`to` ISO-8601 with a mandatory explicit offset (regex `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$`), naive timestamps rejected.
+- **No `response` schema** (same reason as `/process`: would bypass `stringifyWithBigInt` for the bigint sums). Body-validation only. Repo maps Drizzle `SUM`/`COUNT` (string|null) → `bigint`, SQL `COALESCE(...,0)`.
+- **Layout:** RTP DB access lives in `db/actions.repository.ts` (`findRtpByUser`/`findRtpCasino`) — one-file-per-table; NO `db/rtp.repository.ts`.
+- **Currency is case-sensitive, never normalized** (parity with `/process`). A requested-but-inactive user is omitted, not zero-filled (natural `GROUP BY`).
+- **Cross-page consistency is per-page, not transactional** — documented behavior, not a bug (see [[decisions#D44]] §11).

@@ -251,6 +251,16 @@ host-vs-container split below is deliberate.
 - **`HMAC_SECRET` defaults to `test`** in `docker-compose.yml` (the spec §3 example secret) so `docker compose up` is zero-config for a reviewer. Override it (shell/`.env`) for any non-trivial deployment — it is the entire trust boundary.
 - **Seed defaults:** `npm run seed` creates `SEED_USERS` (default `10000`) accounts `seed-user-{1..N}` in `USD` at `SEED_BALANCE` (default `1000000`), plus the acceptance account `8|USDT|USD`/`USD`/`74322001` (always upserted first). Idempotent (`ON CONFLICT DO NOTHING`); `--fresh` truncates `actions` + `accounts` before seeding. Fixed balance ⇒ deterministic, no RNG.
 - **Maximum 100 actions per request** (`actions` array `maxItems:100`, configurable in `src/schemas/process.ts`; chosen to bound single-transaction size / lock-hold vs throughput — `.claude/memory/decisions.md#D42`). Over-cap → validation 400.
+- **RTP reports (`.claude/memory/decisions.md#D44`):**
+  - Time window is **half-open `[from, to)`** — `from` inclusive, `to` exclusive; adjacent windows do not double-count boundary rows.
+  - `from`/`to` are ISO-8601 with a **mandatory explicit timezone** (`Z` or `±HH:MM`); naive timestamps are rejected (400).
+  - **Maximum window = 90 days** (`RTP_MAX_RANGE_DAYS` env, default `90`); `from≥to`, over-cap, or an unparseable date → `400 {code:206}`.
+  - Casino `rounds = COUNT(DISTINCT (user_id, game_id))` with ≥1 applied bet in-window (reuse-safe; equals the sum of per-user rounds).
+  - `rtp` is computed in SQL (`ROUND(SUM(win)/NULLIF(SUM(bet),0), 4)`), rounded to 4 dp, and is `null` when the denominator is 0.
+  - Pagination is **keyset** on `(user_id, currency)`; `limit` default 50, max 100. The cursor encodes **position only** — `from`/`to`/filters travel in the body on every request (Stripe/AWS/GraphQL-Relay convention). Sequential next-page only; no skip-to-page-N.
+  - The report is **consistent within a page, not transactional across pages** — concurrent writes may surface on a later page.
+  - **Currency filter is case-sensitive** — send currency exactly as stored (the spec uses `USD`); parity with `/process` (no normalization there either).
+  - A requested-but-inactive user (`user_ids=[X]` with no in-window activity) is **omitted** from the response (no synthesized zero-row).
 
 ## Limitations
 
@@ -263,6 +273,9 @@ Production-hardening items deliberately out of scope:
 5. **No rate limiting.** Fix: token bucket per client / IP / user.
 6. **No replay protection.** Fix: nonce or timestamp in signed body.
 7. **`npm audit` reports vulnerabilities in transitive deps** (5 moderate, 2 high, 1 critical). None exploitable in our HTTP-HMAC surface. Production fix: resolutions or upgrades after compatibility review.
+8. **RTP pagination is sequential** — no skip-to-page-N capability (the industry-standard keyset trade-off at billion-row scale). Fix: keep a snapshot id or expose a bounded offset overlay.
+9. **RTP cross-page consistency** — the report is consistent within a page but not transactional across pages; concurrent writes may appear on subsequent pages. Fix: snapshot-isolated pagination (REPEATABLE READ held across pages, or a snapshot id encoded in the cursor).
+10. **Window-wide `SUM(amount)` can exceed `MAX_SAFE_INTEGER`** at billions of rows, even though each individual amount is in-range; the BigInt serializer would then throw → 500. At the seed/runner scale (≈1M rounds × 1K users) sums stay safe. Fix: string/decimal-encode large integer sums on the RTP wire.
 
 ## Performance
 
@@ -293,6 +306,10 @@ runs tests/runner/benchmark.
   take-home; expected to live at the deployment/infra layer.
 - Security audit (lock-timeout, property tests) → **phase d**.
 - Benchmark methodology + RTP scale tuning → **phase f** / **phase e**.
+- **RTP scale escalation (if the phase-f benchmark misses p99 < 200 ms — `decisions.md#D37`/`#D44`):** `created_at`-range partitioning of `actions` (monthly); a `rtp_*_summary` materialized rollup by `(user_id, currency, day)`. Not built — Option A + the `actions_rtp_idx` partial covering index is the locked baseline.
+- **RTP snapshot-isolated pagination** (cross-page transactional consistency — `decisions.md#D44` §11).
+- **RTP window-wide `SUM` > `MAX_SAFE_INTEGER`** — string/decimal-encode large integer sums on the report wire.
+- **ETag / `Cache-Control` on the RTP report endpoints** (reads are cacheable; deferred for the take-home).
 - Per-tenant HMAC secrets with rotation
 - Mutation testing (Stryker)
 - OpenTelemetry tracing + Prometheus metrics
