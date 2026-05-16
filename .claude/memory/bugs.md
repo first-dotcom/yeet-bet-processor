@@ -127,6 +127,62 @@ The b5.1 dead-export audit found, besides the deleted `BalanceLookupRequest` (a 
 
 ---
 
+### BUG-10: Uppercase-hex UUID `action_id` → HTTP 500 (CLOSED — audit-1, [[decisions#D43]])
+
+**What happened:** A spec-valid UUID with uppercase hex digits (RFC 4122 §3 explicitly permits this on receipt) caused an uncaught HTTP 500. It also had a *silent* face: a mixed-case `original_action_id` in a rollback misclassified its target as `pre_rollback_pending` instead of reversing it — a wrong balance with no error.
+
+**Why:** The `Uuid` wire schema accepts any hex case, but Postgres canonicalizes the `uuid` column type to lowercase. The service keys its in-memory classifier / `inBatchTargets` / pending-claim maps by the *raw client string*, so an uppercase incoming id never matched the lowercase stored row → lookup miss → 500 (or, for rollback, silent mis-resolution).
+
+**How to avoid:** Normalize `action_id` and `original_action_id` to `.toLowerCase()` at the single route-ingest chokepoint (`src/routes/process.route.ts`), so every downstream lookup/comparison/stored row uses one canonical form. Do NOT tighten the `Uuid` regex to lowercase-only — RFC 4122 §3 forbids rejecting uppercase on receipt ([[decisions#D43]] sub-decision 1).
+
+**Test that would have caught it:** `test/integration/uuid-normalization.spec.ts` (5 tests — uppercase bet, uppercase rollback target, mixed-case round-trip).
+
+Status: **CLOSED.** See [[decisions#D43]].
+
+---
+
+### BUG-11: Defensive throws inside the tx callback would silently abort the tx (CLOSED — audit-2, [[decisions#D43]])
+
+**What happened:** Two defensive assertions (mismatch-verdict-reached-persistence, NEW-action-missing-from-inserted-set) lived *inside* `db.transaction(async (tx) => …)`. Unreachable today, but a future refactor making either reachable would silently roll back the **entire** tx — wiping the audit/rejection rows already inserted in the same callback and breaking [[decisions#D8]] idempotency-replay history (a replay would re-evaluate instead of returning the cached result).
+
+**Why:** Drizzle rolls the whole callback back on any throw. An assertion that fires *after* `insertActions` but inside the tx destroys those INSERTs along with the abort.
+
+**How to avoid:** Return a `TxCommitted` intermediate (`{kind:'committed', balance, verdicts, insertedRows}`) from the tx; build the response transactions array — and run its invariant assertions — *post-commit*, outside the tx. A post-commit throw aborts the request (correct → 500) but the rows are already durably committed. Only the cross-account `23505/actions_pkey` race may throw in-tx (pg has already auto-aborted; re-thrown as `IdempotencyConflictError`).
+
+**Test that would have caught it:** The relocation is structural (assertions are by-design unreachable); covered by the full idempotency-replay suite proving audit/rejection rows survive every error path.
+
+Status: **CLOSED.** See [[decisions#D43]] sub-decision 5.
+
+---
+
+### BUG-12: In-batch rollback-of-sibling-rollback misclassified as pre-rollback (CLOSED — audit-3, [[decisions#D43]])
+
+**What happened:** A single batch `[rollback r1→b1(applied), rollback r2→r1]` resolved `r2` as `pre_rollback_pending` instead of rejecting it **201** (rollback-of-rollback). Cross-request the same shape correctly returned 201; only the *same-batch* case was wrong — a real service-code defect (the only one of the audit cycle).
+
+**Why:** The in-order resolution walk, on an applied rollback, overlaid the rollback's *target* (`r1`'s original `b1`) as `rolled_back` in `inBatchTargets` but never registered `r1`'s **own** `action_id` as an in-batch target. So when `r2` (targeting `r1`) classified, `resolveTarget(r1)` missed the same-batch `r1`, fell to "not found", and recorded a pre-rollback.
+
+**How to avoid:** On the applied-rollback branch of the walk, also `inBatchTargets.set(a.action_id, {actionType:'rollback', amount:targetAmount, userId, currency, status:'applied'})` (~13 additive lines, `wallet.service.ts`). `classifyRollback` then hits the `target.actionType==='rollback'` branch → **201** ("no undo the undo", [[decisions#D29]]), matching cross-request behavior at any chain depth.
+
+**Test that would have caught it:** `test/integration/process.spec.ts → in_batch_rollback_of_sibling_rollback_returns_201` (RED before the fix, GREEN after); plus the chain-depth-3 cross-request test.
+
+Status: **CLOSED.** See [[decisions#D43]] sub-decision 6.
+
+---
+
+### BUG-13: Unexpected 5xx echoed `err.message` to the client (CLOSED — audit-4, [[decisions#D43]])
+
+**What happened:** The consolidated `setErrorHandler`'s catch-all `reply.send(err)` serialized `err.message` into the response for any non-`DomainError`, non-403 error. Raw Postgres errors (constraint names, table names, SQL detail) and the post-commit internal-invariant assertion strings (`internal: …`) reached clients on any unexpected 5xx.
+
+**Why:** Only 403 (empty body) and `DomainError` (`{code,message}`) had explicit branches; everything else fell through to Fastify's default serializer, which includes `err.message` (stack is hidden, message is not).
+
+**How to avoid:** For any non-`DomainError`/non-403 error resolving to `≥500`, reply with a generic constant message at the Fastify-default *shape* (`{statusCode,error:'Internal Server Error',message:'Internal Server Error'}`). 4xx Fastify-default passthrough (validation/invalid-JSON/413) and the `DomainError` branch are unchanged; Fastify still logs the real error at `error` level for ops. The envelope-*shape* normalization (vs. `{code,message}`) is separately tracked for phase d ([[bugs#BUG-9]]-class); only the *leak* was urgent.
+
+**Test that would have caught it:** `test/integration/error-handler.spec.ts → unexpected_5xx_does_not_leak_error_message` (asserts generic message + absence of `internal:` / `constraint` / `actions_` / pg-detail patterns) and `domain_error_branch_still_precedes_the_5xx_scrub`.
+
+Status: **CLOSED.** See [[decisions#D43]] sub-decision 10.
+
+---
+
 ## Template
 
 ### BUG-N: <short title>
