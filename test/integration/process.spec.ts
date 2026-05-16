@@ -3139,3 +3139,358 @@ describe('process_partial_success_replay', () => {
     }
   })
 })
+
+// ═══════════════ audit-3 LOW/NIT coverage cleanup (tests only) ════════════
+
+// L1 — known user, UNKNOWN currency, on the /process (actions) path.
+// Extends balance.spec.ts → same_user_different_currency (lookup-only) to the
+// actions-present code path: findForUpdate misses the composite key → 103.
+describe('process_l1_unknown_currency_actions', () => {
+  const U = `l1-${Date.now()}`
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('known_user_unknown_currency_with_actions_returns_404_code_103', async () => {
+    const { rawBody, authHeader } = sign({
+      user_id: U,
+      currency: 'EUR', // account exists only for USD
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'bet', amount: 100, action_id: '1e000000-0000-4000-8000-00000000000a' }],
+    })
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(404)
+    expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
+  })
+})
+
+// L2 — CLARIFYING: same action_id sent sequentially to two currency accounts
+// of the SAME user. action_id is a global PK (D7) and the classifier scopes
+// the replay identity by (userId, currency), so the second request is NOT a
+// replay — it is an idempotency conflict (422/200). The audit's "both succeed"
+// framing was wrong; the test name records the real behavior.
+describe('process_l2_cross_currency_same_action_id', () => {
+  const U = `l2-${Date.now()}`
+  const X = '12000000-0000-4000-8000-00000000000c'
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [
+        { userId: U, currency: 'USD', balance: 1000n },
+        { userId: U, currency: 'EUR', balance: 500n },
+      ],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('same_user_two_currencies_same_action_id_second_is_idempotency_conflict', async () => {
+    const mk = (currency: string) =>
+      sign({
+        user_id: U,
+        currency,
+        game: GAME,
+        game_id: GAME_ID,
+        finished: true,
+        actions: [{ action: 'bet', amount: 100, action_id: X }],
+      })
+    const usd = mk('USD')
+    const res1 = await post(usd.rawBody, usd.authHeader)
+    expect(res1.statusCode).toBe(200)
+    expect(res1.json().balance).toBe(900)
+
+    const eur = mk('EUR')
+    const res2 = await post(eur.rawBody, eur.authHeader)
+    expect(res2.statusCode).toBe(422)
+    expect(res2.json()).toEqual({ code: 200, message: 'Idempotency conflict on action_id' })
+
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db.select().from(actions).where(eq(actions.actionId, X))
+      expect(rows).toHaveLength(1) // only the USD row; global PK
+      expect(rows[0]?.currency).toBe('USD')
+      const usdAcc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      const eurAcc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'EUR')))
+      expect(usdAcc[0]?.balance).toBe(900n) // debited once
+      expect(eurAcc[0]?.balance).toBe(500n) // untouched
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// L5 — replay of a noop_matched_pre_rollback bet echoes its original tx_id.
+describe('process_l5_noop_matched_replay', () => {
+  const U = `l5-${Date.now()}`
+  const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+  const X = '15000000-0000-4000-8000-00000000000a'
+  const RB = '15000000-1111-4111-8111-00000000000b'
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('noop_matched_pre_rollback_bet_replay_echoes_original_tx_id', async () => {
+    // Pre-rollback for X (X not yet seen) → pre_rollback_pending.
+    const pre = sign({
+      ...env,
+      actions: [{ action: 'rollback', action_id: RB, original_action_id: X }],
+    })
+    expect((await post(pre.rawBody, pre.authHeader)).statusCode).toBe(200)
+
+    // bet X → matches the pending → noop_matched_pre_rollback, tx_id=T.
+    const betReq = sign({ ...env, actions: [{ action: 'bet', amount: 100, action_id: X }] })
+    const r1 = await post(betReq.rawBody, betReq.authHeader)
+    expect(r1.statusCode).toBe(200)
+    const T = r1.json().transactions[0].tx_id as string
+    expect(T).toMatch(new RegExp(`^${UUID_RE}$`))
+    expect(r1.json().balance).toBe(1000)
+
+    // Replay the SAME bet → echoes T, balance unchanged.
+    const r2 = await post(betReq.rawBody, betReq.authHeader)
+    expect(r2.statusCode).toBe(200)
+    expect(r2.json().transactions[0].tx_id).toBe(T)
+    expect(r2.json().balance).toBe(1000)
+
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db.select().from(actions).where(eq(actions.actionId, X))
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.status).toBe('noop_matched_pre_rollback')
+      expect(rows[0]?.txId).toBe(T)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// L6 — balance reaching EXACTLY MAX_SAFE_INTEGER succeeds (the boundary; one
+// more would trip balance_overflow / 204).
+describe('process_l6_balance_max_safe_boundary', () => {
+  const U = `l6-${Date.now()}`
+  const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+  const MAX = BigInt(Number.MAX_SAFE_INTEGER) // 9007199254740991
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: MAX - 100n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('win_to_exactly_max_safe_integer_succeeds_no_precision_loss', async () => {
+    const W = '16000000-0000-4000-8000-00000000000a'
+    const { rawBody, authHeader } = sign({
+      ...env,
+      actions: [{ action: 'win', amount: 100, action_id: W }],
+    })
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(normalizeTxIds(res.body)).toBe(
+      `{"game_id":"${GAME_ID}","transactions":[{"action_id":"${W}","tx_id":"<UUID>"}],"balance":9007199254740991}`,
+    )
+    expect(res.json().balance).toBe(Number.MAX_SAFE_INTEGER)
+
+    const ctx = dbCtx()
+    try {
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(MAX)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// L7 — a bet on (user, USD) never reads or writes (user, EUR).
+describe('process_l7_cross_currency_independence', () => {
+  const U = `l7-${Date.now()}`
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [
+        { userId: U, currency: 'USD', balance: 1000n },
+        { userId: U, currency: 'EUR', balance: 500n },
+      ],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('bet_on_usd_does_not_change_eur_balance', async () => {
+    const { rawBody, authHeader } = sign({
+      user_id: U,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [{ action: 'bet', amount: 100, action_id: '17000000-0000-4000-8000-00000000000a' }],
+    })
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(900)
+
+    const ctx = dbCtx()
+    try {
+      const eur = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'EUR')))
+      expect(eur[0]?.balance).toBe(500n) // exactly unchanged
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// N1 — "no undo the undo" extends to chains: rollback³ still 201.
+describe('process_n1_rollback_chain_length_3', () => {
+  const U = `n1-${Date.now()}`
+  const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+  const one = async (action: object) => {
+    const r = sign({ ...env, actions: [action] })
+    return post(r.rawBody, r.authHeader)
+  }
+  // suffix must be 2 hex chars (Uuid pattern); 'b'/'c' are hex, avoid 'r'.
+  const ID = (n: string) => `19000000-0000-4000-8000-0000000000${n}`
+
+  test('rollback_of_rollback_of_rollback_returns_201', async () => {
+    expect((await one({ action: 'bet', action_id: ID('b1'), amount: 100 })).statusCode).toBe(200)
+    expect(
+      (await one({ action: 'rollback', action_id: ID('c1'), original_action_id: ID('b1') }))
+        .statusCode,
+    ).toBe(200)
+    const r2 = await one({ action: 'rollback', action_id: ID('c2'), original_action_id: ID('c1') })
+    expect(r2.statusCode).toBe(422)
+    expect(r2.json().code).toBe(201)
+    // r3 targets r2 (a rejected rollback row) — type check still fires 201.
+    const r3 = await one({ action: 'rollback', action_id: ID('c3'), original_action_id: ID('c2') })
+    expect(r3.statusCode).toBe(422)
+    expect(r3.body).toBe('{"code":201,"message":"Cannot roll back a rollback action"}')
+  })
+})
+
+// N2 — 3× the same action_id in one batch (existing dedupe test uses 2×).
+describe('process_n2_triple_duplicate_action_id', () => {
+  const U = `n2-${Date.now()}`
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('three_same_action_id_in_batch_returns_422_code_200', async () => {
+    const dup = '12222222-2222-4222-8222-222222222222'
+    const { rawBody, authHeader } = sign({
+      user_id: U,
+      currency: 'USD',
+      game: GAME,
+      game_id: GAME_ID,
+      finished: true,
+      actions: [
+        { action: 'bet', amount: 1, action_id: dup },
+        { action: 'bet', amount: 1, action_id: dup },
+        { action: 'bet', amount: 1, action_id: dup },
+      ],
+    })
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(422)
+    expect(res.json()).toEqual({ code: 200, message: 'Duplicate action_id in request' })
+  })
+})
+
+// N3 — same action_id+amount, DIFFERENT game_id → replay (D38: envelope
+// fields excluded from the replay identity tuple). Integration variant of the
+// existing unit test payload_identity_excludes_envelope_fields.
+describe('process_n3_gameid_excluded_from_identity', () => {
+  const U = `n3-${Date.now()}`
+  const X = '13000000-0000-4000-8000-00000000000a'
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('same_action_id_amount_different_game_id_is_replay_not_conflict', async () => {
+    const mk = (gameId: string) =>
+      sign({
+        user_id: U,
+        currency: 'USD',
+        game: GAME,
+        game_id: gameId,
+        finished: true,
+        actions: [{ action: 'bet', amount: 100, action_id: X }],
+      })
+    const g1 = mk('GAME-ONE')
+    const r1 = await post(g1.rawBody, g1.authHeader)
+    expect(r1.statusCode).toBe(200)
+    const T = r1.json().transactions[0].tx_id as string
+    expect(r1.json().balance).toBe(900)
+
+    const g2 = mk('GAME-TWO') // different game_id, same action_id + amount
+    const r2 = await post(g2.rawBody, g2.authHeader)
+    expect(r2.statusCode).toBe(200) // replay, NOT 422/200 conflict
+    expect(r2.json().transactions[0].tx_id).toBe(T) // original tx echoed
+    expect(r2.json().balance).toBe(900) // no second debit
+    expect(r2.json().game_id).toBe('GAME-TWO') // echoes the request's game_id
+
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db.select().from(actions).where(eq(actions.actionId, X))
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.gameId).toBe('GAME-ONE') // first request's value persisted
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})

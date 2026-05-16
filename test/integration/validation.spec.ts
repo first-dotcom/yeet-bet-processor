@@ -112,3 +112,37 @@ describe('validation_actions_max_items', () => {
     expect(res.statusCode).toBe(400) // schema rejects first — not 413 or 500
   })
 })
+
+// ───────────── L3/L4 — empty-string + null-body validation ────────────────
+//
+// audit-3 LOW cleanup. L3 pins the schema minLength:1 on user_id/currency.
+// L4 covers a literal `null` JSON body (4 bytes, valid HMAC) — distinct from
+// auth.spec.ts → empty_body (0 bytes → parses to {} → 400). `null` parses to
+// null which matches neither envelope arm → 400.
+
+describe('validation_empty_and_null_body', () => {
+  const U = `valnull-${Date.now()}`
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('empty_user_id_and_empty_currency_return_400', async () => {
+    const emptyUser = sign({ user_id: '', currency: 'USD' })
+    expect((await post(emptyUser.rawBody, emptyUser.authHeader)).statusCode).toBe(400)
+    const emptyCurr = sign({ user_id: U, currency: '' })
+    expect((await post(emptyCurr.rawBody, emptyCurr.authHeader)).statusCode).toBe(400)
+  })
+
+  test('literal_null_json_body_returns_400', async () => {
+    const { rawBody, authHeader } = signedRequest('null', TEST_SECRET) // 4 raw bytes
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(400)
+  })
+})

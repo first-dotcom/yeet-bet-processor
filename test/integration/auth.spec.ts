@@ -216,3 +216,33 @@ describe('health_endpoint', () => {
     expect(res.json()).toEqual({ status: 'ok' })
   })
 })
+
+// ───────────── N5/N6 — empty / absent digest after scheme (audit-3 NIT) ───
+//
+// Integration coverage for the empty-digest cases (unit hmac.spec.ts covers
+// length/charset variants but not these at the HTTP boundary). Both → 403,
+// empty body (the spec §3 / D-class auth exception — never {code,message}).
+
+describe('hmac_empty_digest_cases', () => {
+  test('scheme_space_empty_digest_returns_403', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/aggregator/takehome/process',
+      headers: { 'content-type': 'application/json', authorization: 'HMAC-SHA256 ' },
+      payload: '{}',
+    })
+    expect(res.statusCode).toBe(403)
+    expect(res.body).toBe('')
+  })
+
+  test('scheme_only_no_space_returns_403', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/aggregator/takehome/process',
+      headers: { 'content-type': 'application/json', authorization: 'HMAC-SHA256' },
+      payload: '{}',
+    })
+    expect(res.statusCode).toBe(403)
+    expect(res.body).toBe('')
+  })
+})

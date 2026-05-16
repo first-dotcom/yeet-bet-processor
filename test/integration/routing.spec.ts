@@ -209,3 +209,25 @@ describe('content_type_charset_and_case', () => {
     expect(res.body).toBe('{"balance":1000}')
   })
 })
+
+// ───────────── N4 — non-POST verbs on /process (audit-3 NIT) ──────────────
+//
+// Only POST is registered on the endpoint; every other verb must be a
+// route-miss (404/405), never reach the handler. Catches an accidental
+// wrong-method registration.
+
+describe('http_other_verbs_on_process', () => {
+  beforeEach(async () => {
+    app = await buildApp({ secret: TEST_SECRET, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  for (const method of ['PUT', 'DELETE', 'PATCH'] as const) {
+    test(`${method.toLowerCase()}_on_process_endpoint_returns_404_or_405`, async () => {
+      const res = await app.inject({ method, url: '/aggregator/takehome/process' })
+      expect([404, 405]).toContain(res.statusCode)
+    })
+  }
+})
