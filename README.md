@@ -250,6 +250,7 @@ host-vs-container split below is deliberate.
 - **`finished` semantics:** accepted as an optional envelope-level field (spec scenarios D/F/G/H omit it). The wallet persists the value on every action row but applies **no semantic logic** — actions are processed regardless of whether a round has been marked finished. The wallet trusts the provider's action sequence; round-state gating is the provider's concern, not the aggregator's. "A HINT, not a STATE" (`.claude/memory/decisions.md#D39`).
 - **`HMAC_SECRET` defaults to `test`** in `docker-compose.yml` (the spec §3 example secret) so `docker compose up` is zero-config for a reviewer. Override it (shell/`.env`) for any non-trivial deployment — it is the entire trust boundary.
 - **Seed defaults:** `npm run seed` creates `SEED_USERS` (default `10000`) accounts `seed-user-{1..N}` in `USD` at `SEED_BALANCE` (default `1000000`), plus the acceptance account `8|USDT|USD`/`USD`/`74322001` (always upserted first). Idempotent (`ON CONFLICT DO NOTHING`); `--fresh` truncates `actions` + `accounts` before seeding. Fixed balance ⇒ deterministic, no RNG.
+- **Maximum 100 actions per request** (`actions` array `maxItems:100`, configurable in `src/schemas/process.ts`; chosen to bound single-transaction size / lock-hold vs throughput — `.claude/memory/decisions.md#D42`). Over-cap → validation 400.
 
 ## Limitations
 

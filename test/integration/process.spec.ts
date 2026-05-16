@@ -2791,3 +2791,351 @@ describe('process_mixed_three_type', () => {
     }
   })
 })
+
+// ───────────────── D8 cached rejection vs CHANGED state ───────────────────
+//
+// audit-3 FIX 1 (HIGH): the Stripe-pattern invariant (D8) is "a replay returns
+// the ORIGINAL rejection, never a fresh re-evaluation." Existing replay tests
+// (replay_of_rejected, E5) replay against an UNCHANGED balance, so the cached
+// path and a re-evaluation are indistinguishable. Here the underlying issue is
+// fixed between attempts (a sibling win tops the account up) — a re-evaluation
+// would now SUCCEED; the cache must still return 100.
+
+describe('process_d8_cached_rejection_changed_state', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `d8-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 100n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('d8_cached_rejection_after_balance_topped_up_still_returns_100', async () => {
+    const A = 'd8000000-0000-4000-8000-00000000000a'
+    const W = 'd8000000-1111-4111-8111-00000000000b'
+
+    // Step 1: bet 200 > balance 100 → rejected, cached.
+    const betReq = sign({ ...env(), actions: [{ action: 'bet', amount: 200, action_id: A }] })
+    const res1 = await post(betReq.rawBody, betReq.authHeader)
+    expect(res1.statusCode).toBe(400)
+    expect(res1.body).toBe(
+      '{"code":100,"message":"Player has not enough funds to process an action"}',
+    )
+
+    // Step 2: win 500 (DIFFERENT action_id) → applied, balance 100 + 500 = 600.
+    const winReq = sign({ ...env(), actions: [{ action: 'win', amount: 500, action_id: W }] })
+    const res2 = await post(winReq.rawBody, winReq.authHeader)
+    expect(res2.statusCode).toBe(200)
+    expect(res2.json().balance).toBe(600)
+
+    // Step 3: replay the ORIGINAL bet (same action_id, same payload, same HMAC).
+    // A re-evaluation against the now-600 balance would APPLY (200 ≤ 600) and
+    // return 200. D8 requires the cached rejection: still 400/100, exact bytes.
+    const res3 = await post(betReq.rawBody, betReq.authHeader)
+    expect(res3.statusCode).toBe(400)
+    expect(res3.body).toBe(
+      '{"code":100,"message":"Player has not enough funds to process an action"}',
+    )
+
+    const ctx = dbCtx()
+    try {
+      // Balance untouched by the replay (600, NOT 400).
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(600n)
+      // Exactly one row for A; the cached rejection, never re-applied.
+      const rows = await ctx.db.select().from(actions).where(eq(actions.actionId, A))
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.status).toBe('rejected')
+      expect(rows[0]?.errorCode).toBe(100)
+      expect(rows[0]?.txId).toBeNull()
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// ───────────────── code 204 — win-sum overflow branch ────────────────────
+//
+// audit-3 FIX 3 (MEDIUM): the route guard is `totalBet > MAX_SAFE ||
+// totalWin > MAX_SAFE`. process_validation_matrix only exercises the bet
+// branch. This covers the win OR-branch (each amount ≤ MAX_SAFE so Ajv passes;
+// only the per-type SUM trips the guard → 204, no rows persisted).
+
+describe('process_win_sum_overflow', () => {
+  const U = `winovf-${Date.now()}`
+  const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('batch_win_sum_overflows_max_safe_integer_rejected_code_204', async () => {
+    const half = Math.floor(Number.MAX_SAFE_INTEGER / 2) + 1 // ≤ MAX_SAFE each
+    const a = 'fa111111-1111-4111-8111-111111111111'
+    const b = 'fb222222-2222-4222-8222-222222222222'
+    const { rawBody, authHeader } = sign({
+      ...env,
+      actions: [
+        { action: 'win', amount: half, action_id: a },
+        { action: 'win', amount: half, action_id: b },
+      ],
+    })
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(400)
+    expect(res.body).toBe(
+      '{"code":204,"message":"Sum or resulting balance exceeds MAX_SAFE_INTEGER"}',
+    )
+
+    const ctx = dbCtx()
+    try {
+      const rows = await ctx.db
+        .select()
+        .from(actions)
+        .where(and(eq(actions.userId, U), eq(actions.currency, 'USD')))
+      expect(rows).toHaveLength(0) // route-level guard: no audit trail
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// ───────── in-batch rollback-of-a-sibling-rollback (audit-3 FIX 5) ────────
+//
+// FIX 5 (MEDIUM): a batch [rollback r1→b1(applied), rollback r2→r1]. r2's
+// target is r1, a NEW rollback being inserted in THIS batch. D29 ("no undo the
+// undo") requires r2 → 201. The resolution walk must register an applied
+// rollback's OWN action_id as an in-batch target so a sibling rollback-of-the-
+// rollback resolves it as actionType='rollback' → classifier 201. r1 still
+// succeeds, so the batch is a partial_success (200): r1 applied (tx_id set),
+// r2 rejected/201 (tx_id null — the OPEN-3 implicit signal, as in J3).
+
+describe('process_in_batch_rollback_of_rollback', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  beforeEach(async () => {
+    U = `ibror-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('in_batch_rollback_of_sibling_rollback_returns_201', async () => {
+    const B1 = 'cafe0000-0000-4000-8000-00000000000b'
+    const R1 = 'cafe1111-1111-4111-8111-000000000001'
+    const R2 = 'cafe2222-2222-4222-8222-000000000002'
+
+    // Step 1: bet 100 → applied, balance 900.
+    const bet = sign({ ...env(), actions: [{ action: 'bet', action_id: B1, amount: 100 }] })
+    expect((await post(bet.rawBody, bet.authHeader)).statusCode).toBe(200)
+
+    // Step 2: [rollback R1→B1 (applies, balance→1000), rollback R2→R1 (201)].
+    const batch = sign({
+      ...env(),
+      actions: [
+        { action: 'rollback', action_id: R1, original_action_id: B1 },
+        { action: 'rollback', action_id: R2, original_action_id: R1 },
+      ],
+    })
+    const res = await post(batch.rawBody, batch.authHeader)
+
+    // Partial success: r1 applied, r2 rejected/201. Balance reflects only r1.
+    expect(res.statusCode).toBe(200)
+    expect(res.json().balance).toBe(1000)
+    const txs = res.json().transactions as { action_id: string; tx_id: string | null }[]
+    const r1tx = txs.find((t) => t.action_id === R1)
+    const r2tx = txs.find((t) => t.action_id === R2)
+    expect(r1tx?.tx_id).toMatch(new RegExp(`^${UUID_RE}$`))
+    expect(r2tx?.tx_id).toBeNull()
+
+    const ctx = dbCtx()
+    try {
+      const b1 = await ctx.db.select().from(actions).where(eq(actions.actionId, B1))
+      const r1 = await ctx.db.select().from(actions).where(eq(actions.actionId, R1))
+      const r2 = await ctx.db.select().from(actions).where(eq(actions.actionId, R2))
+      expect(b1[0]?.status).toBe('rolled_back')
+      expect(r1[0]?.status).toBe('applied')
+      expect(r2[0]?.status).toBe('rejected')
+      expect(r2[0]?.errorCode).toBe(201)
+      expect(r2[0]?.txId).toBeNull()
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})
+
+// ───────────────── D1 cross-round exploit — DOCUMENTED KNOWN GAP ──────────
+//
+// audit-3 FIX 7 — closes the CLAUDE.md requirement
+//   "[ ] Cross-round exploit documented as known gap with failing test".
+//
+// THE GAP (decisions.md D1, Story 1 — spec-literal): rollback is per-action
+// only. A provider can bet → rollback that bet → then WIN on the SAME game_id
+// in separate requests; the user is credited for a round they never paid for.
+// Our implementation accepts this by design (D1): the spec defines per-action
+// rollback (§2.1) and is silent on cross-round reconciliation; adding a "win
+// requires a surviving applied bet for this game_id" rule would break
+// legitimate free-spin / bonus-credit / promotional flows (D1 alternatives
+// rejected). In production a wallet-level reconciliation layer — OUTSIDE the
+// aggregator's responsibility — would reject the unpaid win.
+//
+// This test encodes the SECURE behavior a reconciliation layer would enforce
+// (the cross-round win is rejected). It is wrapped in `test.fails` because our
+// spec-literal implementation does NOT enforce it: the assertion fails on
+// purpose, and `test.fails` records that expected failure WITHOUT breaking the
+// suite — a failing test that documents the known gap, exactly as the spec
+// requirement asks. See README "Assumptions and limitations".
+
+describe('process_d1_cross_round_known_gap', () => {
+  let U: string
+  const G1 = '1761034000999999999' // a single game_id reused across requests
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: G1, finished: true })
+  beforeEach(async () => {
+    U = `d1cr-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  // EXPECTED TO FAIL — documents the D1 cross-round exploit as a known gap.
+  test.fails('d1_cross_round_exploit_documented_as_known_gap', async () => {
+    const BET = 'd1c00000-0000-4000-8000-000000000001'
+    const RBK = 'd1c01111-1111-4111-8111-000000000002'
+    const WIN = 'd1c02222-2222-4222-8222-000000000003'
+
+    // 1) bet 100 on game G1 → applied, balance 900.
+    const b = sign({ ...env(), actions: [{ action: 'bet', action_id: BET, amount: 100 }] })
+    expect((await post(b.rawBody, b.authHeader)).json().balance).toBe(900)
+
+    // 2) rollback that bet (separate request) → applied, balance back to 1000.
+    const rb = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: RBK, original_action_id: BET }],
+    })
+    expect((await post(rb.rawBody, rb.authHeader)).json().balance).toBe(1000)
+
+    // 3) win 500 on the SAME game G1 (separate request). The round was never
+    //    paid for (its only bet was rolled back). A reconciliation layer would
+    //    REJECT this. Our spec-literal aggregator APPLIES it (balance 1500) —
+    //    so the secure assertion below fails, and `test.fails` flips that
+    //    expected failure to a documented pass.
+    const w = sign({ ...env(), actions: [{ action: 'win', action_id: WIN, amount: 500 }] })
+    const winRes = await post(w.rawBody, w.authHeader)
+
+    // SECURE behavior (NOT implemented per D1): the unpaid cross-round win is
+    // rejected. This assertion fails today — that failure IS the documentation.
+    expect(winRes.statusCode).toBe(400)
+  })
+})
+
+// ───────────── partial-success batch REPLAY (audit-3 FIX 8) ───────────────
+//
+// FIX 8 (MEDIUM): a partial-success batch (one applied + one rejected/201)
+// replayed VERBATIM must echo each row's original tx_id (applied) or null
+// (rejected), with NO balance change. Replay coverage previously existed only
+// for all-applied (all_replays_all_applied) and all-rejected (E5).
+
+describe('process_partial_success_replay', () => {
+  let U: string
+  const env = () => ({ user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true })
+  const A = (s: string) => `ba000000-0000-4000-8000-00000000${Buffer.from(s).toString('hex')}`
+  beforeEach(async () => {
+    U = `psr-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('partial_success_batch_replay_echoes_per_row_no_balance_change', async () => {
+    // Setup (J3-shaped): bet p1 applied, rollback q1→p1 applied.
+    const b = sign({ ...env(), actions: [{ action: 'bet', action_id: A('p1'), amount: 100 }] })
+    expect((await post(b.rawBody, b.authHeader)).statusCode).toBe(200)
+    const rb1 = sign({
+      ...env(),
+      actions: [{ action: 'rollback', action_id: A('q1'), original_action_id: A('p1') }],
+    })
+    expect((await post(rb1.rawBody, rb1.authHeader)).statusCode).toBe(200)
+
+    // Partial-success batch: bet p2 applies (tx_id set); rollback z9 targets
+    // q1 (an applied rollback) → rejected/201 (tx_id null). Balance 1000 - 50.
+    const mix = sign({
+      ...env(),
+      actions: [
+        { action: 'bet', action_id: A('p2'), amount: 50 },
+        { action: 'rollback', action_id: A('z9'), original_action_id: A('q1') },
+      ],
+    })
+    const res1 = await post(mix.rawBody, mix.authHeader)
+    expect(res1.statusCode).toBe(200)
+    const t1 = res1.json().transactions as { action_id: string; tx_id: string | null }[]
+    const p2tx = t1.find((t) => t.action_id === A('p2'))?.tx_id
+    const z9tx = t1.find((t) => t.action_id === A('z9'))?.tx_id
+    expect(p2tx).toMatch(new RegExp(`^${UUID_RE}$`))
+    expect(z9tx).toBeNull()
+    expect(res1.json().balance).toBe(950)
+
+    // REPLAY the exact same batch — verbatim payload + HMAC.
+    const res2 = await post(mix.rawBody, mix.authHeader)
+    expect(res2.statusCode).toBe(200)
+    const t2 = res2.json().transactions as { action_id: string; tx_id: string | null }[]
+    // Each row echoes its original outcome; balance unmoved.
+    expect(t2.find((t) => t.action_id === A('p2'))?.tx_id).toBe(p2tx)
+    expect(t2.find((t) => t.action_id === A('z9'))?.tx_id).toBeNull()
+    expect(res2.json().balance).toBe(950)
+    // Request order preserved.
+    expect(t2.map((t) => t.action_id)).toEqual([A('p2'), A('z9')])
+
+    const ctx = dbCtx()
+    try {
+      const p2 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('p2')))
+      const z9 = await ctx.db
+        .select()
+        .from(actions)
+        .where(eq(actions.actionId, A('z9')))
+      expect(p2).toHaveLength(1) // no duplicate row on replay
+      expect(z9).toHaveLength(1)
+      expect(p2[0]?.status).toBe('applied')
+      expect(z9[0]?.status).toBe('rejected')
+      expect(z9[0]?.errorCode).toBe(201)
+      const acc = await ctx.db
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.userId, U), eq(accounts.currency, 'USD')))
+      expect(acc[0]?.balance).toBe(950n)
+    } finally {
+      await ctx.pool.end()
+    }
+  })
+})

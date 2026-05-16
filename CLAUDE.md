@@ -74,7 +74,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - [x] Pre-rollback (rollback before original → original noop'd) — b5 (b7 absorbed into b5)
 - [x] Idempotency on action_id; rejection cached (Stripe pattern) — b3-redux (bet) / b4 (win) / b5-redux (rollback, action-type-discriminated identity tuple)
 - [ ] Non-negative balance globally
-- [ ] Cross-round exploit documented as known gap with failing test
+- [x] Cross-round exploit documented as known gap with failing test (test/integration/process.spec.ts → d1_cross_round_exploit_documented_as_known_gap)
 - [ ] RTP excludes rolled-back from sums; rolled-back tracked separately
 - [ ] T8: rounds = unique game_ids with ≥1 surviving applied bet
 - [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE; next: phase E (RTP).**

@@ -146,3 +146,66 @@ describe('currency_case_sensitivity', () => {
     expect(res.body).toBe('{"balance":1000}')
   })
 })
+
+// ───────────── content-type charset suffix + case (audit-3 FIX 2) ─────────
+//
+// FIX 2 (HIGH): `application/json; charset=utf-8` is the most common JSON
+// content-type real clients emit. It must route to the application/json HMAC
+// parser (D24), NOT the `*` catch-all (which would 415 every real client or,
+// worse, bypass HMAC). HTTP content-types are case-insensitive (RFC 9110 §8.3)
+// so `Application/JSON` must behave identically.
+
+describe('content_type_charset_and_case', () => {
+  const TEST_USER = `ct-charset-${Date.now()}`
+
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: TEST_USER, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('content_type_application_json_with_charset_routes_to_hmac_parser', async () => {
+    const { rawBody, authHeader } = sign({ user_id: TEST_USER, currency: 'USD' })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/aggregator/takehome/process',
+      headers: { 'content-type': 'application/json; charset=utf-8', authorization: authHeader },
+      payload: rawBody,
+    })
+    expect(res.statusCode).toBe(200) // NOT 415, NOT 403
+    expect(res.body).toBe('{"balance":1000}')
+  })
+
+  test('content_type_application_json_with_charset_invalid_hmac_returns_403', async () => {
+    const { rawBody } = sign({ user_id: TEST_USER, currency: 'USD' })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/aggregator/takehome/process',
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        // Wrong signature: must still reach the HMAC verifier (403), NOT 415.
+        authorization: `HMAC-SHA256 ${'a'.repeat(64)}`,
+      },
+      payload: rawBody,
+    })
+    expect(res.statusCode).toBe(403)
+    expect(res.body).toBe('')
+  })
+
+  test('content_type_uppercase_Application_JSON_routes_correctly', async () => {
+    const { rawBody, authHeader } = sign({ user_id: TEST_USER, currency: 'USD' })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/aggregator/takehome/process',
+      headers: { 'content-type': 'Application/JSON', authorization: authHeader },
+      payload: rawBody,
+    })
+    expect(res.statusCode).toBe(200) // content-type case-insensitive (RFC 9110)
+    expect(res.body).toBe('{"balance":1000}')
+  })
+})

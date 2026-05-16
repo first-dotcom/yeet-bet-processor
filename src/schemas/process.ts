@@ -75,7 +75,11 @@ const ProcessEnvelope = Type.Object(
     game: Game,
     game_id: GameId,
     finished: Type.Optional(Type.Boolean()),
-    actions: Type.Array(ActionSchema, { minItems: 1 }),
+    // D42 (audit-3 FIX 10): upper-bound the batch. minItems:1 keeps an empty
+    // array a client error (not a balance lookup); maxItems:100 caps a single
+    // atomic transaction's size (a generous casino-round burst; ~60KB ≤ the
+    // 65536 default body limit). Over-cap → standard Ajv 400.
+    actions: Type.Array(ActionSchema, { minItems: 1, maxItems: 100 }),
   },
   { additionalProperties: false },
 )

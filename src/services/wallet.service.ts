@@ -320,6 +320,19 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
               ...cls.targetView,
               status: 'rolled_back',
             })
+            // audit-3 FIX 5: an applied rollback is itself a rollback row.
+            // Register its OWN action_id as an in-batch target so a sibling
+            // rollback-of-this-rollback later in the same batch resolves it as
+            // actionType='rollback' → classifyRollback returns 201 (D29 "no
+            // undo the undo"), instead of silently recording it as a
+            // pre_rollback_pending (the audit-3 FIX 5 defect).
+            inBatchTargets.set(a.action_id, {
+              actionType: 'rollback',
+              amount: cls.targetAmount,
+              userId: envelope.userId,
+              currency: envelope.currency,
+              status: 'applied',
+            })
             plans.push({
               index: i,
               action: a,
