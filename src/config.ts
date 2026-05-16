@@ -25,6 +25,10 @@ const EnvSchema = Type.Object({
   DATABASE_CONNECTION_TIMEOUT_MS: Type.Integer({ minimum: 1 }),
   DATABASE_STATEMENT_TIMEOUT_MS: Type.Integer({ minimum: 1 }),
   REQUEST_BODY_LIMIT_BYTES: Type.Integer({ minimum: 1024 }),
+  // D44: max (to - from) span accepted by the RTP endpoints, in days. The
+  // schema bound [1, 3650] guards the config itself (≤10y); the default 90
+  // is the operational sweet spot (bounds worst-case aggregate cost).
+  RTP_MAX_RANGE_DAYS: Type.Integer({ minimum: 1, maximum: 3650 }),
 })
 
 export type Config = Static<typeof EnvSchema>
@@ -49,6 +53,7 @@ export function loadConfig(): Config {
     DATABASE_CONNECTION_TIMEOUT_MS: Number(process.env.DATABASE_CONNECTION_TIMEOUT_MS ?? 5000),
     DATABASE_STATEMENT_TIMEOUT_MS: Number(process.env.DATABASE_STATEMENT_TIMEOUT_MS ?? 5000),
     REQUEST_BODY_LIMIT_BYTES: Number(process.env.REQUEST_BODY_LIMIT_BYTES ?? 65536),
+    RTP_MAX_RANGE_DAYS: Number(process.env.RTP_MAX_RANGE_DAYS ?? 90),
   }
   if (!Check.Check(raw)) {
     const errors = [...Check.Errors(raw)].map((e) => `${e.path}: ${e.message}`)

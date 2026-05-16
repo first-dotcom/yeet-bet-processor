@@ -10,6 +10,9 @@ export const ErrorCode = Object.freeze({
   // 203 MIXED_BATCH_TYPES is RETIRED (Q5 Option E permits mixed batches — D38).
   AMOUNT_SUM_OVERFLOW: 204,
   UNSUPPORTED_MEDIA_TYPE: 205,
+  // D44: RTP from/to invalid (from≥to, range > RTP_MAX_RANGE_DAYS, or an
+  // unparseable/impossible date). Single code for all time-value sub-cases.
+  INVALID_TIME_RANGE: 206,
 } as const)
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode]
 
@@ -88,5 +91,35 @@ export class OriginalNotRollbackableError extends DomainError {
   constructor() {
     super(ErrorCode.ORIGINAL_NOT_ROLLBACKABLE, 'Original action is not in a rollback-able state')
     this.name = 'OriginalNotRollbackableError'
+  }
+}
+
+// D44 sub-decision 5/12: a single error class for ALL RTP time-value failures
+// (unparseable/impossible date, from≥to, range > RTP_MAX_RANGE_DAYS). Thrown
+// at the route layer (parity with DuplicateActionIdError /
+// AmountSumOverflowError). One generic message — no sub-case oracle
+// (D5/D35 discipline). httpStatusForCode maps 206 → HTTP 400.
+export class InvalidTimeRangeError extends DomainError {
+  constructor() {
+    super(ErrorCode.INVALID_TIME_RANGE, 'Invalid time range')
+    this.name = 'InvalidTimeRangeError'
+  }
+}
+
+// D44 sub-decision 2 / DELIVERABLE 4: a malformed/tampered RTP pagination
+// cursor is a client INPUT error, not a time-range domain error and not a
+// {code,message} domain failure. Deliberately a plain Error carrying
+// statusCode:400 so the consolidated error handler's non-DomainError,
+// non-403, <500 branch emits the Fastify-default 400 envelope — parity with
+// the schema-validation 400 / invalid-JSON 400 paths already enumerated in
+// patterns.md "Structured-envelope discipline". No new ErrorCode: an invalid
+// cursor is not semantically a time-range error, so reusing 206 would be a
+// category error. The phase-d envelope normalization pass owns all
+// Fastify-default 400s as one decision.
+export class InvalidCursorError extends Error {
+  readonly statusCode = 400
+  constructor() {
+    super('Invalid cursor')
+    this.name = 'InvalidCursorError'
   }
 }

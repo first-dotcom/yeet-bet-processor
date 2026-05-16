@@ -6,6 +6,7 @@ function httpStatusForCode(code: ErrorCode): number {
   switch (code) {
     case ErrorCode.INSUFFICIENT_FUNDS:
     case ErrorCode.AMOUNT_SUM_OVERFLOW:
+    case ErrorCode.INVALID_TIME_RANGE:
       return 400
     case ErrorCode.ACCOUNT_NOT_FOUND:
       return 404
