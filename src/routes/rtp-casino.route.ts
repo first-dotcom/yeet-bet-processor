@@ -14,8 +14,10 @@ export const rtpCasinoRoute: FastifyPluginAsync<RtpCasinoRouteOptions> = async (
     '/reports/rtp/casino',
     { schema: { body: RtpCasinoRequestSchema } },
     // Service throws InvalidTimeRangeError (→ 400/206) — incl. the strict
-    // calendar guard. Return the object directly so the reply serializer
-    // renders the bigint sums (never reply.send a bigint payload).
+    // calendar guard. Return the result object; the app-level BigInt
+    // serializer (setReplySerializer) renders the bigint sums whether the
+    // handler returns or reply.send()s — `return` is the thin-handler style,
+    // parity with processRoute (service produces the shape, route delegates).
     async (req) =>
       computeRtpCasino(fastify.db, { rtpMaxRangeDays: opts.rtpMaxRangeDays }, req.body),
   )

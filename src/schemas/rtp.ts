@@ -10,7 +10,14 @@ import { Currency, UserId } from './common.js'
 // style and sidestep JS-string backslash-escape ambiguity (`'\d'` collapses to
 // `'d'` in a string literal). A regex-valid but impossible date (e.g.
 // 2026-02-30) passes here and is caught downstream by the service-side
-// new Date()/Number.isNaN guard (D44 sub-decision 5).
+// new Date()/Number.isNaN guard + strict calendar check (D44 sub-decision 5).
+//
+// MIRROR: `src/services/rtp.service.ts` `ISO_CAPTURE` re-encodes this exact
+// grammar with capture groups for the calendar guard. The duplication is
+// deliberate (N1, phase-e self-audit): the two serve different purposes
+// (boundary validation here vs field extraction there); a shared form would
+// couple a validation string to a capturing regex for a small win. Keep the
+// grammar in sync — any change here must mirror to ISO_CAPTURE and vice versa.
 const ISO_8601_REGEX =
   '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$'
 

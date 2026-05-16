@@ -309,6 +309,9 @@ host-vs-container split below is deliberate.
   - A requested-but-inactive user (`user_ids=[X]` with no in-window activity) is **omitted** from the response (no synthesized zero-row).
   - **Calendar dates are strictly validated** — `2026-02-30`, `2026-04-31`, `2025-02-29` (non-leap) are rejected `400 {code:206}`. V8 `new Date()` silently rolls these over, so a regex-and-`NaN`-only check is insufficient; a leap-year-aware field check enforces it (`decisions.md#D44 §5`).
   - `user_ids` filter accepts at most **100** entries per request (D42 unbounded-array parity); over-cap → validation `400`.
+  - **Window bounds are millisecond-precision.** The schema accepts up to 6 fractional-second digits, but `new Date()` parses milliseconds — sub-millisecond digits (e.g. `T00:00:00.123456Z`) are truncated. Action `created_at` is microsecond-precision (Postgres `now()`), so up to <1 ms of boundary actions may land just inside/outside a truncated bound. Negligible at any realistic reporting granularity.
+  - **Windowing is per-action, not per-round.** A win counts toward `total_win` even if its round's bet fell outside the window; such a window yields `rounds:0` (no in-window applied bet) and `rtp:null` (zero denominator) — the natural consequence of half-open windows + D6's bet-based `rounds`.
+  - **Keyset full-final-page:** when a page returns exactly `limit` rows and no data remains, `next_cursor` is still non-null; the next request returns an empty page with `next_cursor:null`. Standard keyset behavior — detecting end-of-data without a probe would require fetching `limit+1` per request (doubling tail-page I/O).
 
 ## Limitations
 

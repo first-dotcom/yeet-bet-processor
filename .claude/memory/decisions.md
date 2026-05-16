@@ -754,12 +754,12 @@ Files materially touched across the cycle: `routes/process.route.ts` (UUID norma
 7. **`rtp` computed in SQL (not in the service).**
 ```sql
 ROUND(
-  SUM(amount) FILTER (WHERE action_type='win' AND status='applied')
+  COALESCE(SUM(amount) FILTER (WHERE action_type='win' AND status='applied'), 0)
   / NULLIF(SUM(amount) FILTER (WHERE action_type='bet' AND status='applied'), 0),
   4
 )::float8 AS rtp
 ```
-`SUM` over a `bigint` column is `numeric` in Postgres, so the division is exact (no bigint→double precision loss for the ratio); `NULLIF` yields the spec's `null`-on-zero for free; one clause replaces two service steps. README §6 "unconventional query, good reason" entry.
+`SUM` over a `bigint` column is `numeric` in Postgres, so the division is exact (no bigint→double precision loss for the ratio); `NULLIF` yields the spec's `null`-on-zero for free; one clause replaces two service steps. README §6 "unconventional query, good reason" entry. *Numerator `COALESCE` (sub-commit-2 self-audit correction — this entry originally omitted it): without it a row with applied bets but **zero** applied wins computes `NULL / sum = NULL` → `rtp:null`, but the spec defines `null` only when the **denominator** (applied bets) is zero. `COALESCE(...,0)` makes bets-but-no-wins → `rtp:0.0` (genuine in-window activity, zero return). Added in the sub-commit-1 implementation; the `actions.repository.ts` comment flagged the drift; D44 §7 corrected here post-implementation, parallel to the §5 calendar-guard correction.*
 
 8. **Rounds (reaffirms [[decisions#D6]]/T8).** Per-user `COUNT(DISTINCT game_id) FILTER (WHERE action_type='bet' AND status='applied')` in-window. Casino `COUNT(DISTINCT (user_id, game_id)) FILTER (WHERE action_type='bet' AND status='applied')` in-window — the `(user_id, game_id)` tuple is reuse-safe (`game_id` is opaque text) and equals the sum of per-user rounds by definition.
 

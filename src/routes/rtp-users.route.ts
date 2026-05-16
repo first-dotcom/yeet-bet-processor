@@ -17,8 +17,10 @@ export const rtpUsersRoute: FastifyPluginAsync<RtpUsersRouteOptions> = async (fa
     { schema: { body: RtpUsersRequestSchema } },
     // Service throws InvalidTimeRangeError (→ 400/206) or InvalidCursorError
     // (→ 400 Fastify-default) — the consolidated error handler maps both.
-    // Return the object directly so the reply serializer renders the bigint
-    // sums (parity with process.route.ts; never reply.send a bigint payload).
+    // Return the result object; the app-level BigInt serializer
+    // (setReplySerializer) renders the bigint sums whether the handler
+    // returns or reply.send()s — `return` is the thin-handler style, parity
+    // with processRoute (service produces the shape, route delegates).
     async (req) => computeRtpUsers(fastify.db, { rtpMaxRangeDays: opts.rtpMaxRangeDays }, req.body),
   )
 }

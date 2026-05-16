@@ -514,3 +514,79 @@ describe('rtp_users_cross_page_concurrency', () => {
     expect(p2.items.map((i) => i.user_id)).toEqual(['cpc', 'cpd'])
   })
 })
+
+// ───────────── status-exclusion edges (L4 — locks the WHERE filter) ──────────
+//
+// Outer WHERE + the actions_rtp_idx partial predicate both filter
+// `status IN ('applied','rolled_back') AND action_type IN ('bet','win')`.
+// These lock that only applied/rolled-back bet/win rows reach the aggregate.
+
+describe('rtp_users_status_exclusion', () => {
+  test('user_with_only_rolled_back_bet_appears_rounds_zero_tracked_separately', async () => {
+    await boot([acct('u1')], [bet('u1', 'g1', 400n, IN, 'rolled_back')])
+    const { items } = parse((await call({ from: FROM, to: TO })).body)
+    // rolled_back row IS in the window set → the group exists, but it is
+    // excluded from total_bet and surfaced only in rolled_back_bet_total.
+    expect(items).toEqual([
+      {
+        user_id: 'u1',
+        currency: 'USD',
+        rounds: 0,
+        total_bet: 0,
+        total_win: 0,
+        rtp: null,
+        rolled_back_bet_total: 400,
+        rolled_back_win_total: 0,
+      },
+    ])
+  })
+
+  test('user_with_only_rejected_actions_omitted', async () => {
+    await boot([acct('u1')], [bet('u1', 'g1', 100n, IN, 'rejected')])
+    const { items, next_cursor } = parse((await call({ from: FROM, to: TO })).body)
+    expect(items).toEqual([]) // status 'rejected' ∉ WHERE → no group
+    expect(next_cursor).toBeNull()
+  })
+
+  test('user_with_only_pre_rollback_pending_omitted', async () => {
+    await boot(
+      [acct('u1')],
+      [
+        {
+          userId: 'u1',
+          currency: 'USD',
+          actionType: 'rollback',
+          amount: null,
+          gameId: 'g1',
+          originalActionId: randomUUID(),
+          status: 'pre_rollback_pending',
+          createdAt: IN,
+        },
+      ],
+    )
+    const { items } = parse((await call({ from: FROM, to: TO })).body)
+    expect(items).toEqual([]) // pre_rollback_pending ∉ WHERE; action_type ∉ WHERE
+  })
+
+  test('user_with_only_noop_matched_pre_rollback_omitted', async () => {
+    await boot([acct('u1')], [bet('u1', 'g1', 100n, IN, 'noop_matched_pre_rollback')])
+    const { items } = parse((await call({ from: FROM, to: TO })).body)
+    expect(items).toEqual([]) // status ∉ WHERE even though action_type='bet'
+  })
+})
+
+// ───────────────── schema lower bounds (L5 — symmetric coverage) ─────────────
+
+describe('rtp_users_schema_bounds', () => {
+  test('limit_zero_returns_400', async () => {
+    await boot([], [])
+    const res = await call({ from: FROM, to: TO, limit: 0 })
+    expect(res.statusCode).toBe(400) // schema minimum:1
+  })
+
+  test('user_ids_empty_array_returns_400', async () => {
+    await boot([], [])
+    const res = await call({ from: FROM, to: TO, user_ids: [] })
+    expect(res.statusCode).toBe(400) // schema minItems:1
+  })
+})

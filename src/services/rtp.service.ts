@@ -48,6 +48,10 @@ export function decodeCursor(cursor: string): { userId: string; currency: string
 }
 
 // ─────────────────────────── time validation ────────────────────────────────
+// MIRROR: `src/schemas/rtp.ts` `ISO_8601_REGEX` encodes the SAME grammar for
+// boundary validation (char-class form, no captures). The duplication is the
+// deliberate N1 choice (phase-e self-audit) — validation vs field-capture
+// serve different purposes; keep the two grammars in sync.
 const ISO_CAPTURE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/
 
