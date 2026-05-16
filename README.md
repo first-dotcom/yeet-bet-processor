@@ -75,10 +75,61 @@ resolved exclusively) is in `.claude/memory/patterns.md`.
 
 ## Run game runner
 
-The RTP game runner ships in **phase f** — no `runner` script exists yet.
-The design is locked in `.claude/memory/decisions.md#D45` (5-tier slot
-payout, `--seed` determinism, RTP-endpoint convergence verification);
-`.claude/memory/decisions.md#D19` holds the performance targets.
+`scripts/runner.ts` (`npm run runner`) is the RTP game runner (spec §5.2 /
+`.claude/memory/decisions.md#D45`). It drives random rounds across users over
+HTTP (full stack incl. HMAC), then verifies RTP convergence against the
+`/reports/rtp/*` endpoints for the same time window.
+
+**Payout model — 5-tier weighted-random slot table** (NOT a trivial
+"always win 95%" rule; real per-spin variance):
+
+| Outcome | probability | win multiplier |
+| ------- | ----------- | -------------- |
+| loss    | 0.600       | 0× (bet only)  |
+| small   | 0.300       | 1×             |
+| medium  | 0.070       | 5×             |
+| large   | 0.025       | 8×             |
+| jackpot | 0.005       | 20×            |
+
+`E[multiplier] = 0.950` exactly, `σ ≈ 2.179`. At the 1M-round default the
+global RTP standard error is `σ/√N ≈ 0.218 %` → a `±0.44 %` 95 %-confidence
+band, comfortably inside the spec's `±1 %` tolerance.
+
+**Pre-seed required** — run `npm run seed` first so the driven accounts
+(`seed-user-1..N`) exist; the runner pre-flights every account and aborts if
+any is missing.
+
+```bash
+npm run seed                                    # accounts (once)
+npm run runner                                  # default: 1000 users × 1000 rounds (1M)
+npm run runner -- --users 100 --rounds-per-user 100   # quick check
+npm run runner -- --seed 42                     # reproducible (seed logged either way)
+npm run runner -- --base-url http://api.example.com   # against a deployed instance
+npm run runner -- --help                        # all flags
+```
+
+Defaults: `--users 1000`, `--rounds-per-user 1000`, `--bet 100`,
+`--currency USD`, `--concurrency = DATABASE_POOL_MAX` (20). Rounds are serial
+within a user, parallel across users; the concurrency default matches the DB
+pool max so the runner never starves its own connections (it is a correctness
+tool, not a load test — that is `npm run benchmark`, phase f sub-commit 2).
+The HMAC secret is read from `HMAC_SECRET` (default `test`), never a flag.
+
+**Expected wall-time** ≈ `(rounds × p50_latency) / concurrency` — roughly
+~4 min at 5 ms p50 / 20-way, ~17 min at 20 ms; a slow run is throughput, not
+a hang.
+
+**Verification (D45 §4 — exact invariants + soft band).** The runner pages
+`/reports/rtp/users` and calls `/reports/rtp/casino` for the run window, then
+**FAILs (exit 1)** if: returned-user-count ≠ driven-user-count; any user's
+`rounds` ≠ `rounds-per-user`; global RTP outside `0.95 ± 0.01`; or the
+empirical per-user RTP std falls outside the CLT band `[σ/√n / 2, σ/√n × 2]`.
+Users beyond `±3σ` are **flagged, not failed** (wide per-user spread is
+expected at finite n). Mean/std/quartiles are reported. Exit 0 on full pass.
+
+A pinned `--seed` makes a whole run reproducible (each user draws from an
+independent Mulberry32 stream derived from the seed, so outcomes are
+scheduling-independent).
 
 ## RTP reports
 
