@@ -114,12 +114,35 @@ describe('rtp_service_validate_time_range', () => {
     )
   })
 
-  test('impossible_date_from_throws_nan_guard', () => {
-    // Regex-valid shape but a non-existent calendar date.
-    expect(() => validateTimeRange('2026-02-30T00:00:00Z', T, 90)).toThrow(InvalidTimeRangeError)
+  // D44 §5 strict calendar guard. `to` is far-future + cap is generous so
+  // from<to and the range cap CANNOT fire — ONLY the calendar guard can throw
+  // (sub-commit-1 had this asserting via the from≥to branch — false coverage).
+  test('day_overflow_feb30_rejected_isolated_from_calendar_guard', () => {
+    expect(() => validateTimeRange('2026-02-30T00:00:00Z', '2027-01-01T00:00:00Z', 3650)).toThrow(
+      InvalidTimeRangeError,
+    )
   })
 
-  test('impossible_date_to_throws', () => {
+  test('day_overflow_apr31_rejected', () => {
+    expect(() => validateTimeRange('2026-04-31T00:00:00Z', '2027-01-01T00:00:00Z', 3650)).toThrow(
+      InvalidTimeRangeError,
+    )
+  })
+
+  test('feb29_non_leap_year_rejected', () => {
+    expect(() => validateTimeRange('2025-02-29T00:00:00Z', '2027-01-01T00:00:00Z', 3650)).toThrow(
+      InvalidTimeRangeError,
+    )
+  })
+
+  test('feb29_leap_year_accepted', () => {
+    // 2028 is a leap year — a real date; must NOT be rejected.
+    expect(() =>
+      validateTimeRange('2028-02-29T00:00:00Z', '2028-03-01T00:00:00Z', 3650),
+    ).not.toThrow()
+  })
+
+  test('out_of_range_month_thirteen_rejected', () => {
     expect(() => validateTimeRange(F, '2026-13-01T00:00:00Z', 90)).toThrow(InvalidTimeRangeError)
   })
 

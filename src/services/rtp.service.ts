@@ -48,10 +48,38 @@ export function decodeCursor(cursor: string): { userId: string; currency: string
 }
 
 // ─────────────────────────── time validation ────────────────────────────────
-// regex-valid input still reaches here; this catches
-// impossible dates (NaN), from≥to, and over-cap. One error class, one generic
-// message. Pure (no DB, no logger) → trivially unit-testable. The route layer
-// is its only caller (parity with the route-level D20/D34 guards).
+const ISO_CAPTURE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/
+
+function assertRealCalendarDate(s: string): void {
+  const m = ISO_CAPTURE.exec(s)
+  if (!m) throw new InvalidTimeRangeError()
+  const num = (i: number): number => {
+    const v = m[i]
+    if (v === undefined) throw new InvalidTimeRangeError()
+    return Number(v)
+  }
+  const year = num(1)
+  const month = num(2)
+  const day = num(3)
+  const hour = num(4)
+  const minute = num(5)
+  const second = num(6)
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+    throw new InvalidTimeRangeError()
+  }
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+  const maxDay =
+    month === 2
+      ? leap
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31
+  if (day < 1 || day > maxDay) throw new InvalidTimeRangeError()
+}
+
 export function validateTimeRange(
   from: string,
   to: string,
@@ -62,6 +90,11 @@ export function validateTimeRange(
   if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
     throw new InvalidTimeRangeError()
   }
+  // Reject day-overflow V8 silently rolled over (D44 §5). Runs before the
+  // from≥to check so a rolled-over date cannot mask as an ordering error
+  // (the sub-commit-1 false-coverage lesson).
+  assertRealCalendarDate(from)
+  assertRealCalendarDate(to)
   if (fromDate.getTime() >= toDate.getTime()) {
     throw new InvalidTimeRangeError()
   }
