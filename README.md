@@ -76,7 +76,9 @@ resolved exclusively) is in `.claude/memory/patterns.md`.
 ## Run game runner
 
 The RTP game runner ships in **phase f** — no `runner` script exists yet.
-See `.claude/memory/decisions.md#D19` for the methodology.
+The design is locked in `.claude/memory/decisions.md#D45` (5-tier slot
+payout, `--seed` determinism, RTP-endpoint convergence verification);
+`.claude/memory/decisions.md#D19` holds the performance targets.
 
 ## RTP reports
 

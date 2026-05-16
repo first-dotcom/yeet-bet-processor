@@ -57,7 +57,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 ## Memory — read before implementing
 
-- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D44; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship; D41 = Docker + seed tooling, phase c — closes D15; D42 = `actions` maxItems:100 cap; D43 = pre-phase-e audit cycle (audits 1–4) — UUID normalization, pool resilience, schema-CHECK canonical source, in-tx-throw discipline, in-batch rollback-of-rollback fix, 5xx scrub, Ajv fail-loud parity, envelope-surface enumeration; closes BUG-10..13, partially closes D18; **D44** = RTP report endpoints — locks phase e: half-open `[from,to)` window, 90d cap (`RTP_MAX_RANGE_DAYS`), position-only keyset cursor `(user_id,currency)`, SQL-computed `rtp` (ROUND/NULLIF), casino rounds = COUNT(DISTINCT (user_id,game_id)), new ErrorCode 206 + `actions_rtp_idx`; closes D37). READ FIRST.
+- `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D45; D38 = wire-shape correction track, supersedes parts of D21/D25/D27/D28/D30/D31/D33; D39 = win + balance-range guard + `finished` optionality; D40 = b5-redux rollback — closes the rollback decision set, all scenarios A–J ship; D41 = Docker + seed tooling, phase c — closes D15; D42 = `actions` maxItems:100 cap; D43 = pre-phase-e audit cycle (audits 1–4) — UUID normalization, pool resilience, schema-CHECK canonical source, in-tx-throw discipline, in-batch rollback-of-rollback fix, 5xx scrub, Ajv fail-loud parity, envelope-surface enumeration; closes BUG-10..13, partially closes D18; D44 = RTP report endpoints — locks phase e: half-open `[from,to)` window, 90d cap (`RTP_MAX_RANGE_DAYS`), position-only keyset cursor `(user_id,currency)`, SQL-computed `rtp` (ROUND/NULLIF), casino rounds = COUNT(DISTINCT (user_id,game_id)), new ErrorCode 206 + `actions_rtp_idx`; closes D37; **D45** = game runner + benchmark — locks phase f design: 5-tier slot table (E=0.95, σ=2.179, ±0.44% headroom under the ±1% gate), `--seed` deterministic runner, exact-invariant per-user verify, large pre-signed HMAC body pool for the write benchmark (closes the wraparound gap), realistic self-seeding `seed:bench`, BORDERLINE band + precise §9 miss tree; partially closes D18; design only — implements in f1/f2). READ FIRST.
 - `.claude/memory/patterns.md` — code patterns to follow.
 - `.claude/memory/bugs.md` — gotchas to avoid (populated over time).
 - `.claude/memory/benchmarks.md` — performance baselines (populated after benchmarks).
@@ -77,10 +77,10 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 - [x] Cross-round exploit documented as known gap with failing test (test/integration/process.spec.ts → d1_cross_round_exploit_documented_as_known_gap)
 - [x] RTP excludes rolled-back from sums; rolled-back tracked separately (phase e — D44 §9)
 - [x] T8: rounds = unique game_ids with ≥1 surviving applied bet (phase e — D44 §8; casino = `COUNT(DISTINCT (user_id,game_id))`)
-- [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE. Phase E (RTP) DONE — both report endpoints, `actions_rtp_idx` (0002). Next: phase d (security) / phase f (runner + benchmark).**
+- [x] Docker Compose boots clean (phase C) — Bundle 1 single-stage alpine; db+db_test+migrate(one-shot)+app; verified clean on a fresh volume. **Phase C DONE. Phase E (RTP) DONE — both report endpoints, `actions_rtp_idx` (0002). Phase F DESIGN LOCKED (D45 — runner + benchmark; not yet implemented). Next: implement f1 (runner) → f2 (benchmark + seed:bench) → phase d (security).**
 - [x] Seed script creates accounts — `scripts/seed.ts`: 10k `seed-user-{i}` USD @ 1,000,000 + acceptance account; idempotent + `--fresh` (phase C)
-- [ ] RTP runner ~95%, ±1% tolerance
-- [ ] Performance: p99 < 100ms process, ≥ 3000 req/s
+- [ ] RTP runner ~95%, ±1% tolerance (phase f — D45 design locked; not yet implemented — f1)
+- [ ] Performance: p99 < 100ms process, ≥ 3000 req/s (phase f — D45 design locked; not yet implemented — f2)
 - [ ] Security: HMAC constant-time, no secret in logs, parameterized SQL, no negative balance under load
 
 ## Quick reference
