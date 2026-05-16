@@ -45,8 +45,14 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
     ...(opts.bodyLimit !== undefined ? { bodyLimit: opts.bodyLimit } : {}),
     ajv: {
       customOptions: {
+        // All four are fail-loud: unknown fields, defaults, and type
+        // coercion never silently mutate a request. `useDefaults:false`
+        // keeps parity with `coerceTypes:false`/`removeAdditional:false`
+        // (audit-4 L3) — no schema declares a `default`, so this is inert
+        // today and guards against a future `default` masking a missing
+        // required field.
         removeAdditional: false,
-        useDefaults: true,
+        useDefaults: false,
         coerceTypes: false,
         allErrors: false,
       },

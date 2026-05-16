@@ -2,7 +2,10 @@ import { describe, expect, test } from 'vitest'
 import { computeHmacHex, parseAuthHeader, verifyHmac } from '../../../src/lib/hmac.js'
 
 describe('compute_hmac_hex', () => {
-  test('spec_section_3_example_no_spaces', () => {
+  // audit-4 N1: names were section-swapped (the compact body is the spec §8
+  // example, the spaced body is the spec §3 example). Renamed descriptively
+  // and section refs dropped — both spec example signatures stay pinned.
+  test('spec_example_compact_body_signature_verifies', () => {
     const body = Buffer.from(
       '{"user_id":"8|USDT|USD","currency":"USD","game":"acceptance:test"}',
       'utf8',
@@ -12,7 +15,7 @@ describe('compute_hmac_hex', () => {
     )
   })
 
-  test('spec_section_8_example_with_spaces_after_colons', () => {
+  test('spec_example_spaced_body_signature_verifies', () => {
     const body = Buffer.from(
       '{"user_id": "8|USDT|USD","currency": "USD","game": "acceptance:test"}',
       'utf8',

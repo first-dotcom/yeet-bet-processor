@@ -37,7 +37,7 @@ export class ConfigError extends Error {
   }
 }
 
-function loadConfig(): Config {
+export function loadConfig(): Config {
   const raw = {
     NODE_ENV: process.env.NODE_ENV,
     PORT: process.env.PORT ? Number(process.env.PORT) : undefined,
@@ -53,6 +53,14 @@ function loadConfig(): Config {
   if (!Check.Check(raw)) {
     const errors = [...Check.Errors(raw)].map((e) => `${e.path}: ${e.message}`)
     throw new ConfigError(`Invalid env configuration:\n  ${errors.join('\n  ')}`)
+  }
+  // audit-4 L5: per-field bounds pass independently; a MIN > MAX pair would
+  // silently misconfigure the pg pool. Cross-check here so the entrypoint's
+  // ConfigError handler fails fast at boot rather than degrading at runtime.
+  if (raw.DATABASE_POOL_MIN > raw.DATABASE_POOL_MAX) {
+    throw new ConfigError(
+      `Invalid env configuration:\n  DATABASE_POOL_MIN (${raw.DATABASE_POOL_MIN}) must be <= DATABASE_POOL_MAX (${raw.DATABASE_POOL_MAX})`,
+    )
   }
   return raw as Config
 }

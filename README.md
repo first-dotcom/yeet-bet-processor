@@ -67,7 +67,7 @@ storage). Node 22+ required.
 ```bash
 docker compose up -d db_test       # ephemeral test DB on localhost:5434
 npm run db:migrate:test            # apply schema to the test DB
-npm test                           # vitest — 212 tests
+npm test                           # vitest — spec A–J + negative-path matrix (count in test-results.txt)
 ```
 
 Test isolation rationale (dedicated container, tmpfs, `DATABASE_URL_TEST`
@@ -75,8 +75,8 @@ resolved exclusively) is in `.claude/memory/patterns.md`.
 
 ## Run game runner
 
-The RTP game runner ships in **phase f** (`npm run runner` is a placeholder
-until then). See `.claude/memory/decisions.md#D19` for the methodology.
+The RTP game runner ships in **phase f** — no `runner` script exists yet.
+See `.claude/memory/decisions.md#D19` for the methodology.
 
 ## Run RTP reports
 

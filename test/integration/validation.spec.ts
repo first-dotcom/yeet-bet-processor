@@ -146,3 +146,55 @@ describe('validation_empty_and_null_body', () => {
     expect(res.statusCode).toBe(400)
   })
 })
+
+// ───────────── game / game_id maxLength caps (audit-4 L6) ─────────────────
+//
+// L6: game (maxLength:128) and game_id (maxLength:256) gained caps for parity
+// with UserId(256)/Currency(16). game_id is denormalized onto every action
+// row, so an unbounded value is a storage/abuse vector. These pin the bounds
+// (over → 400) and the at-max boundary (exactly-max still routes normally).
+
+describe('validation_game_field_maxlength', () => {
+  const U = `valgame-${Date.now()}`
+  const UUID2 = '7c8affbf-53fd-4fcc-b1ca-18118c5dd287'
+
+  beforeEach(async () => {
+    await resetDbForTest({
+      databaseUrl: TEST_DB_URL,
+      accountsToSeed: [{ userId: U, currency: 'USD', balance: 1000n }],
+    })
+    app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
+  })
+  afterEach(async () => {
+    await app.close()
+  })
+
+  test('game_over_128_chars_returns_400', async () => {
+    const { rawBody, authHeader } = sign({ user_id: U, currency: 'USD', game: 'x'.repeat(129) })
+    expect((await post(rawBody, authHeader)).statusCode).toBe(400)
+  })
+
+  test('game_id_over_256_chars_returns_400', async () => {
+    const { rawBody, authHeader } = sign({
+      user_id: U,
+      currency: 'USD',
+      game: GAME,
+      game_id: 'x'.repeat(257),
+      actions: [{ action: 'bet', amount: 100, action_id: UUID }],
+    })
+    expect((await post(rawBody, authHeader)).statusCode).toBe(400)
+  })
+
+  test('game_at_128_and_game_id_at_256_routes_normally', async () => {
+    const { rawBody, authHeader } = sign({
+      user_id: U,
+      currency: 'USD',
+      game: 'x'.repeat(128),
+      game_id: 'y'.repeat(256),
+      actions: [{ action: 'bet', amount: 100, action_id: UUID2 }],
+    })
+    const res = await post(rawBody, authHeader)
+    expect(res.statusCode).toBe(200) // at-max accepted — NOT 400
+    expect(res.json().balance).toBe(900) // 1000 - 100
+  })
+})

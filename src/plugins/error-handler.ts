@@ -2,8 +2,6 @@ import type { FastifyPluginAsync } from 'fastify'
 import fp from 'fastify-plugin'
 import { DomainError, ErrorCode } from '../models/errors.js'
 
-// D38: 203 MIXED_BATCH_TYPES retired; 201/202 reserved for b5-redux. The
-// exhaustive `never` guard compile-forces a mapping for any new ErrorCode.
 function httpStatusForCode(code: ErrorCode): number {
   switch (code) {
     case ErrorCode.INSUFFICIENT_FUNDS:
@@ -36,6 +34,26 @@ const errorHandler: FastifyPluginAsync = async (fastify) => {
       reply
         .code(httpStatusForCode(domain.code))
         .send({ code: domain.code, message: domain.message })
+      return
+    }
+    // Non-DomainError, non-403. A 4xx (schema-validation 400, invalid-JSON
+    // 400 per BUG-9, body-limit 413) keeps the informative Fastify-default
+    // envelope — accepted today, normalized in phase d (BUG-9-class; see
+    // patterns.md "Structured-envelope discipline"). A 5xx / unknown error
+    // MUST NOT echo err.message to the client: raw pg errors carry constraint
+    // and table names, and the post-commit internal-invariant guards throw
+    // "internal: …" strings. Fastify has already logged the real error at
+    // error level for ops; the client gets a generic, leak-free body.
+    const resolved =
+      typeof (err as { statusCode?: number }).statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 500
+    if (resolved >= 500) {
+      reply.code(resolved).send({
+        statusCode: resolved,
+        error: 'Internal Server Error',
+        message: 'Internal Server Error',
+      })
       return
     }
     reply.send(err)

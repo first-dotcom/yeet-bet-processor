@@ -9,8 +9,11 @@ const Amount = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })
 
 // game_id is an OPAQUE string per spec — NOT a UUID (scenario F/H reuse it
 // across requests). game is "provider:game" (e.g. "acceptance:test").
-const GameId = Type.String({ minLength: 1 })
-const Game = Type.String({ minLength: 1 })
+// maxLength caps for parity with UserId(256)/Currency(16) — game_id is
+// denormalized onto every action row, so an unbounded value is a storage/
+// abuse vector. 128/256 are generous for real provider ids.
+const GameId = Type.String({ minLength: 1, maxLength: 256 })
+const Game = Type.String({ minLength: 1, maxLength: 128 })
 
 export const BetActionSchema = Type.Object(
   {
