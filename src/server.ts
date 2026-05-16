@@ -7,6 +7,7 @@ import errorHandlerPlugin from './plugins/error-handler.js'
 import { hmacPlugin } from './plugins/hmac.js'
 import { healthRoute } from './routes/health.route.js'
 import { processRoute } from './routes/process.route.js'
+import { rtpCasinoRoute } from './routes/rtp-casino.route.js'
 import { rtpUsersRoute } from './routes/rtp-users.route.js'
 
 const AUTH_HEADER_REDACT_PATH = 'req.headers.authorization'
@@ -82,6 +83,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   await app.register(healthRoute)
   await app.register(processRoute)
   await app.register(rtpUsersRoute, { rtpMaxRangeDays: opts.rtpMaxRangeDays ?? 90 })
+  await app.register(rtpCasinoRoute, { rtpMaxRangeDays: opts.rtpMaxRangeDays ?? 90 })
   return app
 }
 
