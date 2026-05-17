@@ -649,6 +649,71 @@ in the internal decision log (see the pointer at the end).
 
 ---
 
+## Assumptions
+
+Deliberate spec interpretations. Where the spec is internally inconsistent,
+ambiguous, or silent on a meaningful detail, the interpretation chosen below is
+the one shipped. None of these are implementation deviations — they are
+scope-of-spec decisions.
+
+### Assumption 1: Acceptance scenarios D and F use math-correct balances
+
+Scenarios D (bet 100 + win 250 in one call) and F (bet 100, then win 700 in a
+separate call) state final balances that do not match their own inputs. The
+starting balance and per-action amounts are unambiguous, so
+`final = seed − Σbet + Σwin` is the only meaningful contract.
+
+| Scenario | Operations | Math-correct | Spec-stated | Drift |
+|---|---|---:|---:|---:|
+| D | bet 100 + win 250 (one request) | 74322151 | 74322051 | −100 |
+| F | bet 100 then win 700 (two requests) | 74322601 | 74322801 | +200 |
+
+The tests assert the math-correct values. Asserting the spec-stated finals
+would require deliberately incorrect arithmetic (a fudge factor) and make the
+wallet logic unreviewable.
+
+### Assumption 2: Spec lists scenarios A-K but defines only A-J
+
+Section 5.1 of the spec says to cover "all acceptance scenarios A–K," but the
+spec body defines only A through J. All ten defined scenarios (A through J) are
+covered with explicit `acceptance_*` tests. There is no K scenario to
+implement.
+
+### Assumption 3: "Single endpoint" scope
+
+The spec states there is "only a single endpoint that can be called," and
+separately requires an endpoint to compute per-user and casino-wide RTP. We
+read the single-endpoint constraint as applying to the bet / win / rollback /
+balance surface, delivered at `/aggregator/takehome/process`. The RTP reports
+are a distinct requirement and ship as their own endpoints
+(`/reports/rtp/users`, `/reports/rtp/casino`). The operational probes
+(`/health`, `/ready`) are unauthenticated infrastructure and unrelated to that
+constraint.
+
+### Assumption 4: Spec example UUIDs in scenarios G-Response-2 and J-Request-1
+
+In the spec PDF, the second-request `action_id` shown in scenario G's second
+response and the second rollback `action_id` in scenario J's first request are
+not valid UUIDs — almost certainly copy-paste artifacts from the document. The
+acceptance tests use the well-formed request UUIDs and assert each `tx_id` by
+UUID-format regex (transaction ids are server-generated).
+
+### Assumption 5: `finished` field is audit metadata, not state
+
+The spec includes `finished` in some scenarios and omits it in others, and
+never defines what it means for processing. We treat it as optional
+envelope-level metadata: when present (`true` or `false`) it is persisted on
+every action row for traceability; when absent the row stores `null`. It never
+gates processing — bets, wins, and rollbacks behave identically regardless of
+its value. Gating on `finished` would break legitimate late-settlement and
+adjustment flows, such as a rollback arriving for a round already reported as
+finished.
+
+These are interpretation decisions, distinct from the accepted scope cuts
+described in **Known residuals & limitations** below.
+
+---
+
 ## Known residuals & limitations
 
 Every accepted gap, in priority order. None is a hidden defect — each is a
