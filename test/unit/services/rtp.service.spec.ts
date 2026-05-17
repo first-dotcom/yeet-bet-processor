@@ -114,9 +114,8 @@ describe('rtp_service_validate_time_range', () => {
     )
   })
 
-  // D44 §5 strict calendar guard. `to` is far-future + cap is generous so
-  // from<to and the range cap CANNOT fire — ONLY the calendar guard can throw
-  // (sub-commit-1 had this asserting via the from≥to branch — false coverage).
+  // Strict calendar guard. `to` is far-future + cap is generous so from<to and
+  // the range cap CANNOT fire — ONLY the calendar guard can throw.
   test('day_overflow_feb30_rejected_isolated_from_calendar_guard', () => {
     expect(() => validateTimeRange('2026-02-30T00:00:00Z', '2027-01-01T00:00:00Z', 3650)).toThrow(
       InvalidTimeRangeError,

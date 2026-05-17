@@ -4,9 +4,9 @@ import { resetDbForTest, testDatabaseUrl } from '../fixtures/db-reset.js'
 import { seedActions } from '../fixtures/seedActions.js'
 
 // Proves only the seedActions behaviors NOT already exercised by the RTP
-// integration specs: the D44 §15 FK-safe pre-check + the in-process CHECK
-// guards. (Auto-UUID, chunking, cross-user/currency are proven implicitly by
-// the dozens of seeded rows across rtp-users/rtp-casino specs.)
+// integration specs: the FK-safe pre-check + the in-process CHECK guards.
+// (Auto-UUID, chunking, cross-user/currency are proven implicitly by the
+// dozens of seeded rows across rtp-users/rtp-casino specs.)
 
 const TEST_DB_URL = testDatabaseUrl()
 const IN = new Date('2026-03-03T00:00:00Z')

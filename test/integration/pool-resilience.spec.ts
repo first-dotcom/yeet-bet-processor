@@ -1,12 +1,11 @@
-// phase d 1/3 (pre-audit MEDIUM 2 + tracked backlog): prove the pg pool
-// degrades gracefully under the realistic failure modes the "never-ending
-// system" requirement implies. Each test builds its OWN short-lived makeDb
-// pool against db_test and ends it in `finally`, so nothing interferes with
-// the shared suite (pid-targeted termination only touches this pool's own
-// backends; the exhaustion pool is max:1 and self-contained).
+// Prove the pg pool degrades gracefully under the realistic failure modes the
+// "never-ending system" requirement implies. Each test builds its OWN
+// short-lived makeDb pool against db_test and ends it in `finally`, so nothing
+// interferes with the shared suite (pid-targeted termination only touches this
+// pool's own backends; the exhaustion pool is max:1 and self-contained).
 //
 // NOT vitest-tested (operational concerns — require network / orchestrator
-// fault injection, documented in the d1 retro instead):
+// fault injection):
 //  - DB temporarily unreachable then restored (needs docker compose control).
 //  - Half-open TCP through a NAT/firewall idle drop (needs L3 fault injection;
 //    the keepAlive *wiring* is proven by the options-passthrough test below).
@@ -95,10 +94,10 @@ describe('db_pool_resilience', () => {
 
       // Kill that backend from an independent connection. The idle pooled
       // client's socket resets → pg-pool re-emits 'error' on the Pool. WITHOUT
-      // makeDb's pool.on('error') handler (audit-1 FIX 2) Node would treat it
-      // as an unhandled 'error' and terminate the process; the handler logs +
-      // lets pg-pool reap the dead client. This test surviving + the recovery
-      // query succeeding IS the proof the handler holds.
+      // makeDb's pool.on('error') handler Node would treat it as an unhandled
+      // 'error' and terminate the process; the handler logs + lets pg-pool
+      // reap the dead client. This test surviving + the recovery query
+      // succeeding IS the proof the handler holds.
       await admin.pool.query('SELECT pg_terminate_backend($1)', [pid])
 
       let ok = false

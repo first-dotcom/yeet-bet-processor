@@ -39,7 +39,7 @@ describe('http_method_and_routing', () => {
   })
 })
 
-// ───────────────── content-type handling (D24/D35) ────────────────────────
+// ───────────────── content-type handling ──────────────────────────────────
 
 describe('content_type_handling', () => {
   beforeEach(async () => {
@@ -89,7 +89,7 @@ describe('content_type_handling', () => {
     expect(res.body).toBe('{"code":205,"message":"Unsupported Media Type"}')
   })
 
-  // D24: prove the request is rejected BEFORE the HMAC verifier runs.
+  // Prove the request is rejected BEFORE the HMAC verifier runs.
   test('content_type_unknown_no_hmac_bypass', async () => {
     const res = await app.inject({
       method: 'POST',
@@ -106,7 +106,7 @@ describe('content_type_handling', () => {
   })
 })
 
-// ───────────────── currency case sensitivity (D3) ─────────────────────────
+// ───────────────── currency case sensitivity ──────────────────────────────
 
 describe('currency_case_sensitivity', () => {
   const TEST_USER = `case-${Date.now()}`
@@ -147,13 +147,13 @@ describe('currency_case_sensitivity', () => {
   })
 })
 
-// ───────────── content-type charset suffix + case (audit-3 FIX 2) ─────────
+// ───────────── content-type charset suffix + case ────────────────────────
 //
-// FIX 2 (HIGH): `application/json; charset=utf-8` is the most common JSON
-// content-type real clients emit. It must route to the application/json HMAC
-// parser (D24), NOT the `*` catch-all (which would 415 every real client or,
-// worse, bypass HMAC). HTTP content-types are case-insensitive (RFC 9110 §8.3)
-// so `Application/JSON` must behave identically.
+// `application/json; charset=utf-8` is the most common JSON content-type real
+// clients emit. It must route to the application/json HMAC parser, NOT the `*`
+// catch-all (which would 415 every real client or, worse, bypass HMAC). HTTP
+// content-types are case-insensitive (RFC 9110 §8.3) so `Application/JSON`
+// must behave identically.
 
 describe('content_type_charset_and_case', () => {
   const TEST_USER = `ct-charset-${Date.now()}`
@@ -210,7 +210,7 @@ describe('content_type_charset_and_case', () => {
   })
 })
 
-// ───────────── N4 — non-POST verbs on /process (audit-3 NIT) ──────────────
+// ───────────── non-POST verbs on /process ────────────────────────────────
 //
 // Only POST is registered on the endpoint; every other verb must be a
 // route-miss (404/405), never reach the handler. Catches an accidental

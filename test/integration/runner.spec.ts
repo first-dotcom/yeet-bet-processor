@@ -8,12 +8,12 @@ import { type SeedAccount, resetDbForTest, testDatabaseUrl } from '../fixtures/d
 // uses global fetch, so app.inject is not enough) + the real test DB. The
 // runner core is invoked directly (no child_process) for speed/debuggability.
 //
-// D45 §10 / self-check concern 5: with a PINNED --seed the run is fully
-// deterministic, so the ~4% chance-flake of an unseeded ±10% assertion is
-// eliminated. The ±1% global gate is the PRODUCTION-scale gate (the default
-// 1M-round run); at 2000 rounds (SE≈4.87%) it is not expected to hold and is
-// deliberately NOT asserted here — structural invariants + determinism +
-// a wide ±10% band are.
+// With a PINNED --seed the run is fully deterministic, so the ~4%
+// chance-flake of an unseeded ±10% assertion is eliminated. The ±1% global
+// gate is the PRODUCTION-scale gate (the default 1M-round run); at 2000
+// rounds (SE≈4.87%) it is not expected to hold and is deliberately NOT
+// asserted here — structural invariants + determinism + a wide ±10% band
+// are.
 
 const TEST_DB_URL = testDatabaseUrl()
 const TEST_SECRET = 'integration-test-secret'
@@ -60,7 +60,7 @@ describe('RTP game runner — small-scale end-to-end (D45 §10)', () => {
     const baseUrl = await boot(tenUsers())
     const r = await runRunner(cfg(baseUrl))
 
-    // Exact invariants (D45 §4) — these MUST hold at any scale.
+    // Exact invariants — these MUST hold at any scale.
     expect(r.drivenUsers).toBe(10)
     expect(r.returnedUsers).toBe(10)
     expect(r.failures.some((f) => f.includes('returned-user-count'))).toBe(false)
@@ -77,7 +77,7 @@ describe('RTP game runner — small-scale end-to-end (D45 §10)', () => {
     // totalWin=179200 / totalBet=200000 → SQL ROUND(...,4) = 0.896. Anchored
     // exactly (regression lock). |0.896−0.95|=0.054 is ~1.1σ at SE≈4.87% —
     // normal small-sample spread, inside the ±10% small-scale band but
-    // (correctly) outside the production ±1% gate (see file header).
+    // (correctly) outside the production ±1% gate.
     expect(r.globalRtp).toBe(0.896)
     expect(Math.abs(r.globalRtp - 0.95)).toBeLessThanOrEqual(0.1)
     expect(Number.isFinite(r.perUserMean)).toBe(true)

@@ -40,9 +40,9 @@ describe('config_pool_bounds_cross_check', () => {
   })
 })
 
-// phase d 2/3 (pre-audit LOW 5, D47): HMAC_SECRET strength advisory. WARN
-// (never throw — docker-compose's `test` default must keep booting for a
-// reviewer); suppressed under NODE_ENV=test so the suite output stays clean.
+// HMAC_SECRET strength advisory. WARN (never throw — docker-compose's `test`
+// default must keep booting for a reviewer); suppressed under NODE_ENV=test so
+// the suite output stays clean.
 const STRONG = 'x7Q2-aB9fK3mZ1pT8wL5vR0nH6cJ4dG2' // 32 chars, not in the weak set
 describe('hmac_secret_strength_advisory', () => {
   test('short_secret_warns_when_not_test_env', () => {
@@ -61,8 +61,8 @@ describe('hmac_secret_strength_advisory', () => {
     process.env.HMAC_SECRET = 'test' // 4 chars AND in the weak set
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     loadConfig()
-    // N1: the length gate and the weak-set advisory are mutually exclusive —
-    // a short weak value trips ONLY the length warning, never both.
+    // The length gate and the weak-set advisory are mutually exclusive — a
+    // short weak value trips ONLY the length warning, never both.
     expect(warn).toHaveBeenCalledTimes(1)
     expect(warn.mock.calls.flat().join(' ')).toMatch(/HMAC_SECRET is only 4 char/)
     expect(warn.mock.calls.flat().join(' ')).not.toMatch(/example\/weak value/)

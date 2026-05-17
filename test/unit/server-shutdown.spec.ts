@@ -1,4 +1,4 @@
-// phase d 3/3 (audit-4 N5) — unit tests for the shutdown/fatal primitives.
+// Unit tests for the shutdown/fatal primitives.
 // The production wiring (process.on(...) inside `if (isEntrypoint())`) never
 // runs under vitest, so server.ts exports gracefulShutdown/handleFatal with
 // injected close/exit/log specifically so the timeout race + fatal path are

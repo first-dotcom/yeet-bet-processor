@@ -79,11 +79,11 @@ describe('balance_unknown_user', () => {
   })
 })
 
-// ───────────────── composite PK insurance (B.4) — isolated user ───────────
+// ───────────────── composite PK insurance — isolated user ─────────────────
 //
 // Same user_id is registered for one currency only; a lookup with a different
-// currency must miss the composite PK and return 404. D3 makes (user_id,
-// currency) the PK; this test pins the case-sensitive composite behavior.
+// currency must miss the composite PK and return 404. (user_id, currency) is
+// the PK; this test pins the case-sensitive composite behavior.
 
 describe('composite_pk_insurance', () => {
   const TEST_USER = `composite-pk-${Date.now()}`

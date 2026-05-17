@@ -13,8 +13,8 @@ import { type SeedAccount, resetDbForTest, testDatabaseUrl } from '../fixtures/d
 import { signRequestBody } from '../fixtures/hmac.js'
 import { type SeedActionRow, seedActions } from '../fixtures/seedActions.js'
 
-// D46-4 — worker boot + scheduling wiring. Proves: (1) the worker is DISABLED
-// by default so the 431-test suite stays on the raw fallback (backfilled=false);
+// Worker boot + scheduling wiring. Proves: (1) the worker is DISABLED
+// by default so the suite stays on the raw fallback (backfilled=false);
 // (2) the `safetyMarginMs > 0` boot assertion fails loud; (3) enabling it runs
 // the one-time boot backfill (backfilled=true, rollup populated, overlay reads
 // equal a raw oracle); (4) app.close() tears the scheduler down BEFORE the
@@ -112,7 +112,7 @@ function normUser(r: Record<string, unknown>): RtpItem {
   }
 }
 
-// Independent raw oracle — the ORIGINAL pre-D46 whole-window aggregate run
+// Independent raw oracle — the ORIGINAL whole-window aggregate run
 // directly against `actions`. The overlay (post-backfill) must byte-match it.
 async function rawUsers(
   from: string,
@@ -158,7 +158,7 @@ async function rollupRowCount(): Promise<number> {
 // inserted strictly AFTER this cutoff is guaranteed to land in a later
 // incremental tick's (cutoff, now−lag] window, deterministically — no reliance
 // on a row "settling within a few ms" and no dangerous tiny pool
-// statement_timeout (FIX #5).
+// statement_timeout.
 async function readCutoff(): Promise<Date> {
   const r = (await db.execute(sql`SELECT cutoff FROM rtp_refresh_state WHERE id = 1`)) as {
     rows: { cutoff: string }[]
@@ -183,7 +183,7 @@ async function waitUntil(cond: () => Promise<boolean>, timeoutMs = 5000): Promis
 
 describe('rtp_worker_boot_disabled_by_default', () => {
   test('no_rtpWorker_option_means_no_backfill_no_interval_raw_path', async () => {
-    // This is the 431-suite invariant: buildApp WITHOUT rtpWorker must NEVER
+    // Suite-wide invariant: buildApp WITHOUT rtpWorker must NEVER
     // backfill or schedule anything; backfilled stays false ⇒ raw read path.
     const u1 = uid()
     await seed(
@@ -273,7 +273,7 @@ describe('rtp_worker_boot_backfill', () => {
   })
 
   test('boot_backfill_runs_analyze_on_rollup_tables_for_planner_stats', async () => {
-    // D46-7: after the one-shot bulk backfill the worker-owned rollup tables
+    // After the one-shot bulk backfill the worker-owned rollup tables
     // must have fresh planner stats (autovacuum has not run yet). A bulk
     // INSERT does NOT update pg_class.reltuples; only ANALYZE/VACUUM do. So
     // reltuples > 0 here is a bug-sensitive proof the post-backfill ANALYZE
@@ -347,19 +347,17 @@ describe('rtp_worker_scheduled_tick', () => {
     // Boot with NO actions (backfill is a clean noop, advancing the persisted
     // cutoff to ≈boot−lag, where lag = statement_timeout + safetyMarginMs).
     //
-    // FIX #5 (de-flake): the old version threaded a 5ms pool
-    // statement_timeout to shrink the cutoff lag, but a 5ms pooled
-    // statement_timeout can KILL the worker's OWN multi-statement refresh tx on
-    // a slow CI box (false negative). Lower-risk approach: keep a normal/
-    // default statement_timeout (no poolStatementTimeoutMs ⇒ the worker's safe
-    // 5000ms default). The row is inserted at the CURRENT instant: it is
+    // Keep a normal/default statement_timeout (no poolStatementTimeoutMs ⇒ the
+    // worker's safe 5000ms default); a tiny pooled statement_timeout could KILL
+    // the worker's OWN multi-statement refresh tx on a slow CI box (false
+    // negative). The row is inserted at the CURRENT instant: it is
     // strictly newer than the post-backfill cutoff (≈boot−lag), so it can
     // never fall below the exclusive lower bound, and is rolled up by the
     // first interval tick whose advancing upper bound (now−lag) reaches it
     // (~lag after insert). DETERMINISM: the cutoff only ever advances to
     // now−lag (always ≥lag behind real time), and a tick processes the
     // (cutoff, now−lag] window and advances the persisted cutoff ATOMICALLY in
-    // one tx (rtp-refresh.service §5/§9) — so the exact tick that would move
+    // one tx — so the exact tick that would move
     // the cutoff past the row is the tick that rolls it up; no skip race, no
     // dependence on a row "settling within a few ms".
     const u1 = uid()
@@ -487,7 +485,7 @@ describe('rtp_worker_tick_failure_never_crashes', () => {
   }, 12_000)
 })
 
-// FIX #1 — same-process re-entrancy guard. Without it, a refresh slower than
+// Same-process re-entrancy guard. Without it, a refresh slower than
 // refreshIntervalMs lets ticks overlap: tick B starts a SECOND
 // refreshRtpRollup, reassigns `inFlight` to its own (fast advisory-lock-skip)
 // promise, orphaning the still-running tick A; then onClose awaits the fast B,
@@ -562,8 +560,8 @@ describe('rtp_worker_overlapping_ticks_no_untracked_inflight', () => {
     try {
       const u1 = uid()
       await seed([acct(u1)], [])
-      // DEFAULT statement_timeout (5000ms) — deliberately NOT the dangerous 5ms
-      // (FIX #5) and NOT a short pool timeout: the wedged refresh A must stay
+      // DEFAULT statement_timeout (5000ms) — deliberately NOT a dangerous tiny
+      // timeout and NOT a short pool timeout: the wedged refresh A must stay
       // blocked in readState long enough to run the assertion window (~1.5s ≪
       // 5s), so its statement_timeout must be the safe default (a short pool
       // timeout would cancel A mid-test, making it self-resolve regardless of

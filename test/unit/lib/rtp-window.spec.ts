@@ -1,4 +1,4 @@
-// D46-3 (+ hourly-bucket amendment) — pure RTP-window slice helper.
+// Pure RTP-window slice helper.
 // `sliceRtpWindow([from,to), cutoff)` returns the disjoint tiling that answers
 // a full-window RTP query EXACTLY by combining cheap rollup data (interior
 // whole UTC buckets, ≤ cutoff) with raw `actions` overlays (the ≤2 partial
@@ -65,7 +65,7 @@ function assertExactTiling(from: Date, to: Date, cutoff: Date): RtpWindowSlices 
 
 describe('rtp_window_bucket_alignment_contract', () => {
   test('RTP_BUCKET_SECONDS_is_one_hour', () => {
-    // The reconciliation gate: A4's overlay imports this; the worker's
+    // The reconciliation gate: the read overlay imports this; the worker's
     // date_trunc('hour', …) unit MUST equal it. A change here is a contract
     // break that must be made in lockstep across slice/worker/overlay.
     expect(RTP_BUCKET_SECONDS).toBe(3600)

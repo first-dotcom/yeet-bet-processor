@@ -21,12 +21,12 @@ const post = (rawBody: string, authHeader: string) =>
     payload: rawBody,
   })
 
-// ───────────── wrong-type inputs — pins coerceTypes:false (FIX 4) ─────────
+// ───────────── wrong-type inputs — pins coerceTypes:false ─────────────────
 //
-// audit-3 FIX 4 (MEDIUM): src/server.ts sets Ajv `coerceTypes:false` — a
-// money-safety-critical setting. With it OFF, `amount:"100"` (string) is a 400;
-// if it were ever flipped ON, a string amount would coerce silently into the
-// BigInt money path. These tests fail loud if the setting regresses.
+// src/server.ts sets Ajv `coerceTypes:false` — a money-safety-critical
+// setting. With it OFF, `amount:"100"` (string) is a 400; if it were ever
+// flipped ON, a string amount would coerce silently into the BigInt money
+// path. These tests fail loud if the setting regresses.
 
 describe('validation_wrong_type_inputs', () => {
   const U = `valtype-${Date.now()}`
@@ -65,13 +65,12 @@ describe('validation_wrong_type_inputs', () => {
     }))
 })
 
-// ───────────── actions array maxItems:100 (audit-3 FIX 10 / D42) ──────────
+// ───────────── actions array maxItems:100 ────────────────────────────────
 //
-// FIX 10 (MEDIUM): `actions` had minItems:1 but NO upper bound, so a
-// within-body-limit batch of thousands of actions ran in one transaction
-// unbounded. D42 caps it at 100 (a generous casino-round burst; ~60KB ≤ the
-// 65536 default body limit). Ajv rejects an over-cap array with the standard
-// validation 400 envelope.
+// `actions` is capped at maxItems:100 (a generous casino-round burst; ~60KB ≤
+// the 65536 default body limit) so a within-body-limit batch of thousands of
+// actions cannot run unbounded in one transaction. Ajv rejects an over-cap
+// array with the standard validation 400 envelope.
 
 describe('validation_actions_max_items', () => {
   const U = `valmax-${Date.now()}`
@@ -113,12 +112,12 @@ describe('validation_actions_max_items', () => {
   })
 })
 
-// ───────────── L3/L4 — empty-string + null-body validation ────────────────
+// ───────────── empty-string + null-body validation ───────────────────────
 //
-// audit-3 LOW cleanup. L3 pins the schema minLength:1 on user_id/currency.
-// L4 covers a literal `null` JSON body (4 bytes, valid HMAC) — distinct from
-// auth.spec.ts → empty_body (0 bytes → parses to {} → 400). `null` parses to
-// null which matches neither envelope arm → 400.
+// Pins the schema minLength:1 on user_id/currency, and covers a literal
+// `null` JSON body (4 bytes, valid HMAC) — distinct from auth.spec.ts →
+// empty_body (0 bytes → parses to {} → 400). `null` parses to null which
+// matches neither envelope arm → 400.
 
 describe('validation_empty_and_null_body', () => {
   const U = `valnull-${Date.now()}`
@@ -147,12 +146,12 @@ describe('validation_empty_and_null_body', () => {
   })
 })
 
-// ───────────── game / game_id maxLength caps (audit-4 L6) ─────────────────
+// ───────────── game / game_id maxLength caps ─────────────────────────────
 //
-// L6: game (maxLength:128) and game_id (maxLength:256) gained caps for parity
-// with UserId(256)/Currency(16). game_id is denormalized onto every action
-// row, so an unbounded value is a storage/abuse vector. These pin the bounds
-// (over → 400) and the at-max boundary (exactly-max still routes normally).
+// game (maxLength:128) and game_id (maxLength:256) have caps for parity with
+// UserId(256)/Currency(16). game_id is denormalized onto every action row, so
+// an unbounded value is a storage/abuse vector. These pin the bounds (over →
+// 400) and the at-max boundary (exactly-max still routes normally).
 
 describe('validation_game_field_maxlength', () => {
   const U = `valgame-${Date.now()}`

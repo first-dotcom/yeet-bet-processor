@@ -13,16 +13,14 @@ import { type SeedAccount, resetDbForTest, testDatabaseUrl } from '../fixtures/d
 import { signRequestBody } from '../fixtures/hmac.js'
 import { type SeedActionRow, seedActions } from '../fixtures/seedActions.js'
 
-// D46-3 (+ hourly-bucket amendment, A4) — focused overlay correctness. Proves
-// the combined (rollup interior + raw edge/recency) read path is byte-equal to
-// an INDEPENDENT raw aggregate of the same window, for the structural slice
-// shapes. The rollup is now keyed by UTC HOUR-START buckets (rtp_*_bucket.
-// bucket); these scenarios are re-parameterized so the interior/edge split
-// happens on HOUR boundaries (sub-hour partial edges, non-hour-aligned and
-// non-midnight cutoffs, cross-hour-bucket rollback) — that is the point of the
-// re-parameterization. NOT the full reconciliation matrix (A5) — this is the
-// implementer's own gate. Equivalence method UNCHANGED: overlay vs the SAME
-// repo fns' raw fallback (the `backfilled` flip), deep-equal, not weakened.
+// Focused overlay correctness. Proves the combined (rollup interior + raw
+// edge/recency) read path is byte-equal to an INDEPENDENT raw aggregate of the
+// same window, for the structural slice shapes. The rollup is keyed by UTC
+// HOUR-START buckets (rtp_*_bucket.bucket); these scenarios exercise the
+// interior/edge split on HOUR boundaries (sub-hour partial edges,
+// non-hour-aligned and non-midnight cutoffs, cross-hour-bucket rollback).
+// Equivalence method: overlay vs the SAME repo fns' raw fallback (the
+// `backfilled` flip), deep-equal.
 
 const TEST_DB_URL = testDatabaseUrl()
 const TEST_SECRET = 'integration-test-secret'
@@ -126,7 +124,7 @@ async function setCutoff(at: Date): Promise<void> {
   )
 }
 
-// Independent raw oracle — the ORIGINAL pre-D46 whole-window aggregate, run
+// Independent raw oracle — the ORIGINAL whole-window aggregate, run
 // directly against `actions`. This is what the overlay must byte-match.
 async function rawUsers(
   from: string,
@@ -368,7 +366,7 @@ describe('rtp_overlay_byte_equals_raw', () => {
   })
 
   test('user_ids_path_byte_identical_and_bypasses_overlay', async () => {
-    // The user_ids path is the indexed seek (D46 §3) — must be unchanged AND
+    // The user_ids path is the indexed seek — must be unchanged AND
     // identical whether backfilled is true or false.
     const u1 = uid()
     const u2 = uid()
@@ -397,7 +395,7 @@ describe('rtp_overlay_byte_equals_raw', () => {
 
   test('backfilled_false_falls_back_to_raw_identical', async () => {
     // No populateRollup() ⇒ backfilled stays false ⇒ master switch routes to
-    // the original raw query. This is the path all 385 existing tests take.
+    // the original raw query (the default read path).
     const u1 = uid()
     await boot(
       [acct(u1)],

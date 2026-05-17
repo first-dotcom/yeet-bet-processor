@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
-// FIX I1 — the oracle imports the SAME single-source RTP metric-column
-// fragments the worker + raw RTP queries use, so the oracle can NEVER silently
-// diverge from the production aggregate (the rollup exists ONLY to equal it).
+// The oracle imports the SAME single-source RTP metric-column fragments the
+// worker + raw RTP queries use, so the oracle can NEVER silently diverge from
+// the production aggregate (the rollup exists ONLY to equal it).
 import { RTP_METRIC_COLS_CASINO, RTP_METRIC_COLS_USER } from '../../src/db/actions.repository.js'
 import { type Db, type DbContext, makeDb } from '../../src/db/client.js'
 import { type RefreshResult, refreshRtpRollup } from '../../src/services/rtp-refresh.service.js'
@@ -20,15 +20,15 @@ let n = 0
 const uid = () => `${PFX}-${n++}`
 
 // Fixed UTC instants. The worker buckets by the row's OWN created_at UTC
-// HOUR-START (D46 hourly-bucket amendment; D44 §9 — markRolledBack never
-// touches created_at so a rolled-back row keeps its original-hour bucket).
+// HOUR-START (markRolledBack never touches created_at so a rolled-back row
+// keeps its original-hour bucket).
 //   HOUR_A  = 2026-03-02T10:00:00Z bucket = 2026-03-02T10:00:00Z
 //   HOUR_A2 = 2026-03-02T10:42:00Z bucket = 2026-03-02T10:00:00Z (SAME hour
 //             as HOUR_A — same calendar day AND same UTC hour, so these two
 //             still collapse to ONE bucket)
 //   HOUR_AX = 2026-03-02T22:30:00Z bucket = 2026-03-02T22:00:00Z (same
 //             calendar day as HOUR_A but a DIFFERENT UTC hour → SEPARATE
-//             bucket; this is the day→hour split the amendment introduces)
+//             bucket; rows split by UTC hour, not by calendar day)
 //   HOUR_B  = 2026-03-03T08:00:00Z bucket = 2026-03-03T08:00:00Z
 //   HOUR_C  = 2026-03-04T12:00:00Z bucket = 2026-03-04T12:00:00Z
 const HOUR_A = new Date('2026-03-02T10:00:00Z')
@@ -39,8 +39,8 @@ const HOUR_C = new Date('2026-03-04T12:00:00Z')
 
 // The UTC hour-start ISO string of an instant — the test-side oracle for the
 // expected `bucket` value. MUST match the worker's hourBucket SQL
-// (date_trunc('hour', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') and A3's
-// slice helper byte-for-byte (the reconciliation gate).
+// (date_trunc('hour', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') and the
+// read-path slice helper byte-for-byte.
 const hourBucketOf = (d: Date): string => {
   const h = new Date(d)
   h.setUTCMinutes(0, 0, 0)
@@ -65,14 +65,13 @@ afterEach(async () => {
 
 // resetDbForTest currently truncates only actions, accounts. The worker tests
 // also own the rollup tables + the singleton state row, so wipe them here and
-// reset the cutoff to epoch (a later task generalizes resetDbForTest — D46-1
-// review). seedActions / resetDbForTest open + close their own pools, so this
-// must run on our ctx pool AFTER those.
+// reset the cutoff to epoch. seedActions / resetDbForTest open + close their
+// own pools, so this must run on our ctx pool AFTER those.
 //
-// M6: the `rtp_refresh_state` row (id=1) is a process-wide SINGLETON shared by
+// The `rtp_refresh_state` row (id=1) is a process-wide SINGLETON shared by
 // EVERY test in this file (and the rollup tables, though those are per-user
 // isolated by `uid()`). Cross-test isolation therefore relies on SERIAL
-// execution — vitest.config.ts sets `fileParallelism: false` (also BUG-5),
+// execution — vitest.config.ts sets `fileParallelism: false` —
 // and every test calls `resetRollup` in its own setup to re-pin
 // cutoff=epoch / last_refresh_at=NULL before running.
 async function resetRollup(accounts: SeedAccount[], rows: SeedActionRow[]): Promise<void> {
@@ -109,7 +108,7 @@ const win = (
 // A direct raw aggregate over `actions` for ONE (user_id, currency,
 // UTC-hour-bucket), mirroring actions.repository.ts FILTER semantics exactly
 // — the test oracle the rollup must equal. The bucket filter uses the SAME
-// UTC-hour-trunc rule as the worker's hourBucket (the reconciliation gate):
+// UTC-hour-trunc rule as the worker's hourBucket:
 // date_trunc('hour', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'.
 async function rawUserBucket(
   userId: string,
@@ -214,7 +213,7 @@ describe('rtp_refresh_applied_bet_win_same_bucket', () => {
   test('single_user_one_bucket_totals_rounds_match_raw', async () => {
     const u = uid()
     // HOUR_A (10:00) + HOUR_A2 (10:42) are the SAME UTC hour → still ONE
-    // bucket (the multiple-rows-same-hour collapse the amendment preserves).
+    // bucket (multiple rows in the same hour collapse into one bucket).
     await resetRollup([acct(u)], [bet(u, 'g1', 1000n, HOUR_A), win(u, 'g1', 950n, HOUR_A2)])
     const res = await refreshRtpRollup(db, OPTS)
     expect(res.skipped).toBe(false)
@@ -238,8 +237,8 @@ describe('rtp_refresh_applied_bet_win_same_bucket', () => {
   test('same_day_different_hours_split_into_separate_buckets', async () => {
     const u = uid()
     // HOUR_A (10:00) and HOUR_AX (22:30) — SAME calendar day, DIFFERENT UTC
-    // hour. Under day bucketing these collapsed into one row; under hour
-    // bucketing they are TWO separate buckets (the point of the amendment).
+    // hour. Under day bucketing these would collapse into one row; under hour
+    // bucketing they are TWO separate buckets.
     await resetRollup([acct(u)], [bet(u, 'g1', 1000n, HOUR_A), bet(u, 'g2', 700n, HOUR_AX)])
     const res = await refreshRtpRollup(db, OPTS)
     expect(res.skipped).toBe(false)
@@ -355,9 +354,9 @@ describe('rtp_refresh_same_bucket_rolled_back', () => {
     // HAVING gate (mirroring the raw query's `status IN ('applied',
     // 'rolled_back') AND action_type IN ('bet','win')` predicate) emits NO
     // group ⇒ NO rollup row is written. This matches the raw query exactly,
-    // which omits such a (user,currency,bucket) entirely (D44 §16). The worker
-    // still succeeds without error. (HAVING is bucket-agnostic — unchanged by
-    // the hourly amendment; this is the s26 phantom-row guard.)
+    // which omits such a (user,currency,bucket) entirely. The worker still
+    // succeeds without error. (HAVING is bucket-agnostic; this guards against
+    // a phantom all-zero rollup row.)
     const res = await refreshRtpRollup(db, OPTS)
     expect(res.skipped).toBe(false)
     expect(res.affectedUserBuckets).toBe(0)
@@ -376,7 +375,8 @@ describe('rtp_refresh_cross_bucket_rollback', () => {
     //    #1 rolls bucket A up as applied; cutoff advances PAST it ("sealed").
     //    Cross-day is ALSO cross-hour now, so this is the cross-bucket
     //    reclassification path (the rollback target lives in an earlier,
-    //    already-rolled-up UTC-hour bucket — source (b) of stageAffectedKeys).
+    //    already-rolled-up UTC-hour bucket — reached via the rollback→target
+    //    join when staging affected keys).
     await resetRollup(
       [acct(u)],
       [
@@ -408,7 +408,7 @@ describe('rtp_refresh_cross_bucket_rollback', () => {
     )
 
     // 2. The bet is rolled back: its status flips to rolled_back (markRolledBack
-    //    only changes status — created_at stays on HOUR_A, D44 §9) AND a NEW
+    //    only changes status — created_at stays on HOUR_A) AND a NEW
     //    rollback row lands at RB_AT (inside window #2, a far later UTC hour).
     //    Its target (the bet) still buckets in the earlier already-rolled-up
     //    bucket A.
@@ -429,7 +429,7 @@ describe('rtp_refresh_cross_bucket_rollback', () => {
     // 3. Refresh #2: the rollback row (in window) joins to its target, whose
     //    bucket A is the earlier already-rolled-up UTC-hour bucket — the
     //    worker must re-recompute bucket A via the rollback→target join
-    //    (source b, hour-bucketed on the target's created_at).
+    //    (hour-bucketed on the target's created_at).
     const r2 = await refreshRtpRollup(db, OPTS)
     expect(r2.skipped).toBe(false)
 
@@ -576,7 +576,7 @@ describe('rtp_refresh_backfill', () => {
   })
 
   test('multi_chunk_backfill_re_creates_temp_table_and_equals_raw', async () => {
-    // FIX M1: span MORE than BACKFILL_CHUNK_DAYS (=7) so the backfill loop
+    // Span MORE than BACKFILL_CHUNK_DAYS (=7) so the backfill loop
     // iterates ≥3 chunks and actually re-CREATEs the _rtp_affected temp table
     // between chunks (the single-chunk test above never exercises the
     // re-CREATE path). 16-day span: minTs-1ms seed →
@@ -645,7 +645,7 @@ describe('rtp_refresh_backfill', () => {
 
 describe('rtp_refresh_empty_db', () => {
   test('backfill_over_zero_actions_is_clean_noop_with_advanced_cutoff', async () => {
-    // FIX M7 (a): backfill with NO actions rows. The MIN(created_at) probe
+    // Backfill with NO actions rows. The MIN(created_at) probe
     // returns NULL → the chunk loop never runs, nothing is staged/written, but
     // the run is NOT skipped and the cutoff still advances (liveness).
     const u = uid()
@@ -668,7 +668,7 @@ describe('rtp_refresh_empty_db', () => {
   })
 
   test('incremental_empty_actions_non_empty_window_recompute_skipped', async () => {
-    // FIX M7 (b): incremental refresh, actions table empty but the window
+    // Incremental refresh, actions table empty but the window
     // (cutoff=epoch, now] is non-empty (a wide time range). Nothing to stage →
     // recompute skipped, zero rows written, no error, cutoff advances.
     const u = uid()

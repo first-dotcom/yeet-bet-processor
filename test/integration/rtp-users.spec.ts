@@ -438,7 +438,7 @@ describe('rtp_users_rtp_math', () => {
   })
 
   test('all_bets_rolled_back_with_applied_win_rtp_null', async () => {
-    // D6 point 3: rolled-back-only bet + applied win ⇒ denominator 0 ⇒ null
+    // rolled-back-only bet + applied win ⇒ denominator 0 ⇒ null
     // (not infinite). The bet is still surfaced via rolled_back_bet_total.
     await boot(
       [acct('u1')],
@@ -488,7 +488,7 @@ describe('rtp_users_large_values', () => {
   })
 })
 
-// ───────────── cross-page consistency (P7 — D44 §11 documented) ──────────────
+// ───────────── cross-page consistency ───────────────────────────────────────
 //
 // The report is consistent within a page, NOT transactional across pages: a
 // row inserted between page reads that sorts AFTER the cursor position DOES
@@ -515,7 +515,7 @@ describe('rtp_users_cross_page_concurrency', () => {
   })
 })
 
-// ───────────── status-exclusion edges (L4 — locks the WHERE filter) ──────────
+// ───────────── status-exclusion edges (locks the WHERE filter) ───────────────
 //
 // Outer WHERE + the actions_rtp_idx partial predicate both filter
 // `status IN ('applied','rolled_back') AND action_type IN ('bet','win')`.
@@ -575,7 +575,7 @@ describe('rtp_users_status_exclusion', () => {
   })
 })
 
-// ───────────────── schema lower bounds (L5 — symmetric coverage) ─────────────
+// ───────────────── schema lower bounds (symmetric coverage) ──────────────────
 
 describe('rtp_users_schema_bounds', () => {
   test('limit_zero_returns_400', async () => {

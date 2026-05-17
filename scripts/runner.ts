@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // scripts/runner.ts
 //
-// RTP game runner — spec §5.2 / decisions.md#D45 (phase f, sub-commit f1).
+// RTP game runner — spec §5.2.
 //
 // Generates random rounds across users, drives /aggregator/takehome/process
 // over HTTP (full stack incl. HMAC), then verifies RTP convergence against the
 // /reports/rtp/* endpoints. NOT the spec-forbidden "always win 95%" rule — a
-// 5-tier weighted-random slot model with realistic variance (D45 §2).
+// 5-tier weighted-random slot model with realistic variance.
 //
 // Decoupled from src/config.ts on purpose: the runner is a pure-HTTP tool and
 // must stay importable by the integration test without triggering DATABASE_URL
@@ -18,7 +18,7 @@ import { createHash, randomInt } from 'node:crypto'
 import { computeHmacHex } from '../src/lib/hmac.js'
 
 // ============================================================
-// PAYOUT MODEL (D45 §2 — 5-tier slot table)
+// PAYOUT MODEL (5-tier slot table)
 // ============================================================
 
 export type OutcomeLabel = 'loss' | 'small' | 'medium' | 'large' | 'jackpot'
@@ -33,8 +33,9 @@ export interface PayoutTier {
   p: number
 }
 
-// LOCKED — D45 §2. Σp = 1.000, E[m] = 0.950, σ ≈ 2.179. Any edit here is a
-// D45 change, not an implementation detail; the math unit tests fail loudly.
+// Σp = 1.000, E[m] = 0.950, σ ≈ 2.179. This table is the contract for the
+// payout model — any edit changes the model itself, not an implementation
+// detail; the math unit tests fail loudly.
 export const PAYOUT_TABLE: readonly PayoutTier[] = [
   { outcome: { label: 'loss', multiplier: 0 }, p: 0.6 },
   { outcome: { label: 'small', multiplier: 1 }, p: 0.3 },
@@ -62,7 +63,7 @@ export function payoutStddev(): number {
 }
 
 // Single source of truth for verification's CLT band. The math unit test
-// asserts this rounds to the D45-locked 2.179.
+// asserts this rounds to the expected 2.179.
 export const PAYOUT_SIGMA = payoutStddev()
 
 // Cumulative thresholds, computed once. selectOutcome walks these; the final
@@ -92,7 +93,7 @@ export function selectOutcome(rng: () => number): Outcome {
 
 // Mulberry32: 32-bit state, fast, well-distributed, returns [0, 1). Chosen
 // for a tiny exact-reproducible implementation (no platform Math.random
-// dependence) — a pinned --seed makes a whole run replayable (D45 §1/§10).
+// dependence) — a pinned --seed makes a whole run replayable.
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0
   return () => {
@@ -106,7 +107,7 @@ export function mulberry32(seed: number): () => number {
 // Each user gets an INDEPENDENT outcome stream derived from (masterSeed,
 // userIndex) via a splitmix-style mix. This decouples a user's outcomes from
 // inter-user scheduling, so the global RTP is fully deterministic for a given
-// --seed regardless of --concurrency (self-check concern 5 / D45 §2).
+// --seed regardless of --concurrency.
 export function deriveUserSeed(masterSeed: number, userIndex: number): number {
   let h = (masterSeed >>> 0) ^ Math.imul(userIndex + 1, 0x9e3779b1)
   h = Math.imul(h ^ (h >>> 16), 0x85ebca6b)
@@ -115,7 +116,7 @@ export function deriveUserSeed(masterSeed: number, userIndex: number): number {
 }
 
 // ============================================================
-// DETERMINISTIC IDS (decoupled from the outcome PRNG — D45 §2)
+// DETERMINISTIC IDS (decoupled from the outcome PRNG)
 // ============================================================
 
 // RFC-4122-shaped v4 UUID derived by hashing the key (NOT drawn from the
@@ -130,7 +131,7 @@ export function deterministicUuid(key: string): string {
   return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20, 32)}`
 }
 
-// Opaque per-round game_id (D6/D44 §8 — rounds = COUNT(DISTINCT game_id)).
+// Opaque per-round game_id (rounds = COUNT(DISTINCT game_id)).
 // Deterministic, unique, human-readable; not a UUID (game_id is opaque text).
 export function gameIdFor(seed: number, userIndex: number, round: number): string {
   return `r-${seed}-${userIndex}-${round}`
@@ -168,8 +169,8 @@ export function buildRoundBody(
       amount: cfg.bet,
     },
   ]
-  // Loss = bet only (matches acceptance C). Win = bet+win same call (matches
-  // acceptance D). win amount = m × bet, always an integer ≥ 1 (D45 §2).
+  // Loss = bet only. Win = bet+win in the same call. win amount = m × bet,
+  // always an integer ≥ 1.
   if (outcome.multiplier > 0) {
     actions.push({
       action: 'win',
@@ -188,7 +189,7 @@ export function buildRoundBody(
 }
 
 // ============================================================
-// STATS HELPERS (verification — D45 §4)
+// STATS HELPERS (verification)
 // ============================================================
 
 export function mean(xs: number[]): number {
@@ -360,10 +361,10 @@ function userIdFor(userIndex: number): string {
   return `seed-user-${userIndex}`
 }
 
-// D44 §2 `user_ids` schema cap. The runner queries the per-user RTP endpoint
+// `user_ids` schema cap. The runner queries the per-user RTP endpoint
 // in `user_ids`-filtered batches of exactly this size so it rides the fast
-// (~1.4 ms) indexed path and bypasses the D46 rollup/overlay entirely
-// (D46 §3). Pure + exported so the chunking is unit-testable.
+// (~1.4 ms) indexed path and bypasses the scheduled rollup/read overlay
+// entirely. Pure + exported so the chunking is unit-testable.
 export const USER_IDS_BATCH_MAX = 100
 
 export function chunkUserIds(userIds: string[], size: number): string[][] {
@@ -375,7 +376,7 @@ export function chunkUserIds(userIds: string[], size: number): string[][] {
 }
 
 // ============================================================
-// PRE-FLIGHT (D45 §3 — abort if any driven account is unseeded)
+// PRE-FLIGHT (abort if any driven account is unseeded)
 // ============================================================
 
 async function preflight(cfg: RunnerConfig, log: (m: string) => void): Promise<void> {
@@ -444,7 +445,7 @@ async function runAllUsers(
   })
 
   // ±1s pad absorbs runner-host vs DB-host clock skew; the half-open
-  // [from, to) window stays well inside RTP_MAX_RANGE_DAYS (D45 §4).
+  // [from, to) window stays well inside RTP_MAX_RANGE_DAYS.
   const from = new Date(Date.now() - 1000).toISOString()
   await withConcurrency(tasks, cfg.concurrency)
   const to = new Date(Date.now() + 1000).toISOString()
@@ -452,7 +453,7 @@ async function runAllUsers(
 }
 
 // ============================================================
-// VERIFICATION (D45 §4 — exact invariants + soft band)
+// VERIFICATION (exact invariants + soft band)
 // ============================================================
 
 interface RtpUserItem {
@@ -504,16 +505,16 @@ async function fetchCasinoRtp(
 }
 
 // Per-user RTP verification reads `/reports/rtp/users` in `user_ids`-filtered
-// batches of ≤100 (D44 §2 cap), NOT by cursor-paging the unfiltered endpoint.
-// D46 §3: the `user_ids`-filtered query is the fast (~1.4 ms) indexed path and
-// is intentionally UNCHANGED by D46 — it bypasses the rollup/overlay machinery
-// entirely, so the runner verifies correctly whether or not the rollup worker
-// has run. Filters travel in the body on every request (D44 §10); the cursor
-// is position-only, so each in-batch page re-echoes the same `user_ids`. A
-// batch of ≤100 distinct users normally fits one page, but we still follow
-// `next_cursor` defensively so a future limit/shape change can't silently
-// truncate a batch. Chunks are disjoint user-id sets ⇒ no cross-batch dupes;
-// order is not global but verify() is order-independent (D45 §4).
+// batches of ≤100 (the schema cap), NOT by cursor-paging the unfiltered
+// endpoint. The `user_ids`-filtered query is the fast (~1.4 ms) indexed path
+// and bypasses the rollup/overlay machinery entirely, so the runner verifies
+// correctly whether or not the rollup worker has run. Filters travel in the
+// body on every request; the cursor is position-only, so each in-batch page
+// re-echoes the same `user_ids`. A batch of ≤100 distinct users normally fits
+// one page, but we still follow `next_cursor` defensively so a future
+// limit/shape change can't silently truncate a batch. Chunks are disjoint
+// user-id sets ⇒ no cross-batch dupes; order is not global but verify() is
+// order-independent.
 async function fetchAllUserRtp(
   cfg: RunnerConfig,
   window: { from: string; to: string },
@@ -606,7 +607,7 @@ export async function verify(
   }
 
   // ±3σ_user outliers — FLAGGED, never failed (a wide per-user spread is
-  // mathematically expected at small n; D45 §4).
+  // mathematically expected at small n).
   const threeSigma = 3 * expectedStd
   const outliers = rows
     .map((r, idx) => ({ userId: r.user_id, rtp: perUser[idx], rounds: r.rounds }))
@@ -673,7 +674,7 @@ function printSummary(r: VerificationResult): void {
 
 async function main(): Promise<void> {
   const cfg = parseArgs(process.argv.slice(2))
-  // seed is logged so an entropy-seeded run stays replayable (D45 §1/§3).
+  // seed is logged so an entropy-seeded run stays replayable.
   process.stdout.write(`[runner] config: ${JSON.stringify({ ...cfg, secret: '<redacted>' })}\n`)
   const result = await runRunner(cfg)
   printSummary(result)

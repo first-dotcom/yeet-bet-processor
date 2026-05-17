@@ -378,8 +378,8 @@ describe('process_validation_matrix', () => {
     expect400({ user_id: U, currency: 'USD', game_id: GAME_ID, finished: true, actions: [bet] }))
   test('envelope_missing_game_id_when_actions_present', () =>
     expect400({ user_id: U, currency: 'USD', game: GAME, finished: true, actions: [bet] }))
-  // D39 INVERSION: b3-redux wrongly required `finished` when actions present;
-  // spec scenarios D/F/G/H omit it. Now LEGAL (was 400). Recorded change.
+  // `finished` is OPTIONAL when actions are present; spec scenarios D/F/G/H
+  // omit it, so this is LEGAL (must not 400).
   test('envelope_missing_finished_when_actions_present_is_legal', async () => {
     const { rawBody, authHeader } = sign({
       user_id: U,
@@ -415,8 +415,7 @@ describe('process_validation_matrix', () => {
       ...fullEnv,
       actions: [{ action: 'bet', amount: 1, action_id: C_ACTION_ID, game_id: GAME_ID }],
     }))
-  // Locked: empty actions array is a client error (minItems:1), NOT a balance
-  // lookup — supersedes the contradictory prompt L bullet.
+  // Empty actions array is a client error (minItems:1), NOT a balance lookup.
   test('actions_array_empty_returns_400', () => expect400({ ...fullEnv, actions: [] }))
 
   test('bet_amount_exceeds_max_safe_integer_returns_400', async () => {
@@ -722,7 +721,7 @@ describe('process_concurrency', () => {
   })
 })
 
-// ───────────────── cross-account same action_id (Q4 race) ─────────────────
+// ───────────────── cross-account same action_id race ─────────────────────
 
 describe('process_cross_account_action_id', () => {
   const A = `acctA-${Date.now()}`
@@ -782,7 +781,7 @@ describe('process_cross_account_action_id', () => {
   })
 })
 
-// ═════════════════════════ b4-redux: win action ══════════════════════════
+// ═════════════════════════ win action ════════════════════════════════════
 
 // ───────────────── acceptance D + F (canonical seed) ─────────────────────
 
@@ -799,9 +798,9 @@ describe('process_acceptance_D_F', () => {
   })
 
   test('acceptance_D__bet_100_plus_win_250_in_one_call', async () => {
-    // D23 drift: spec states final 74322051, but 74322001 − 100 + 250 = 74322151.
-    // We assert the math-correct value; the spec final is a transcription error
-    // (D23). Scenario D's body omits `finished` — the schema must accept it.
+    // Spec states final 74322051, but 74322001 − 100 + 250 = 74322151.
+    // We assert the math-correct value; the spec final is a transcription
+    // error. Scenario D's body omits `finished` — the schema must accept it.
     const D_BET = '7c8affbf-53fd-4fcc-b1ca-18118c5dd287'
     const D_WIN = '86441c7a-560e-4501-b829-110af6a1b956'
     const D_GAME_ID = '1761032910488163506'
@@ -842,9 +841,9 @@ describe('process_acceptance_D_F', () => {
   })
 
   test('acceptance_F__bet_100_then_win_700_separate_calls', async () => {
-    // D23 drift: spec states final 74322801, but 74322001 − 100 + 700 = 74322601.
-    // Math-correct asserted (D23 transcription error). game_id is reused across
-    // the two requests (scenario F demonstrates cross-request game_id reuse).
+    // Spec states final 74322801, but 74322001 − 100 + 700 = 74322601.
+    // Math-correct asserted (spec transcription error). game_id is reused
+    // across the two requests (scenario F demonstrates cross-request reuse).
     const F_BET = 'fbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
     const F_WIN = 'fccccccc-cccc-4ccc-8ccc-cccccccccccc'
     const F_GAME_ID = 'F-1761032910'
@@ -1085,7 +1084,7 @@ describe('process_pass2_edges', () => {
     })
     const res = await post(r.rawBody, r.authHeader)
     expect(res.statusCode).toBe(200)
-    expect(res.json().balance).toBe(100) // D22 — standalone credit
+    expect(res.json().balance).toBe(100) // standalone credit
   })
 
   test('E3_net_zero_mixed_batch', async () => {
@@ -1146,7 +1145,7 @@ describe('process_pass2_edges', () => {
     expect(res1.body).toBe(
       '{"code":100,"message":"Player has not enough funds to process an action"}',
     )
-    // Replay → all-REPLAY all-rejected → cached rejection (C4 row 4).
+    // Replay → all-REPLAY all-rejected → cached rejection.
     const res2 = await post(r.rawBody, r.authHeader)
     expect(res2.statusCode).toBe(400)
     expect(res2.body).toBe(
@@ -1512,7 +1511,7 @@ describe('process_concurrency_win', () => {
   }, 20000)
 })
 
-// ═════════════════════════ b5-redux: rollback ════════════════════════════
+// ═════════════════════════ rollback ══════════════════════════════════════
 
 describe('process_acceptance_G_I_J', () => {
   beforeEach(async () => {
@@ -2792,14 +2791,14 @@ describe('process_mixed_three_type', () => {
   })
 })
 
-// ───────────────── D8 cached rejection vs CHANGED state ───────────────────
+// ───────────────── cached rejection vs CHANGED state ──────────────────────
 //
-// audit-3 FIX 1 (HIGH): the Stripe-pattern invariant (D8) is "a replay returns
-// the ORIGINAL rejection, never a fresh re-evaluation." Existing replay tests
-// (replay_of_rejected, E5) replay against an UNCHANGED balance, so the cached
-// path and a re-evaluation are indistinguishable. Here the underlying issue is
-// fixed between attempts (a sibling win tops the account up) — a re-evaluation
-// would now SUCCEED; the cache must still return 100.
+// The Stripe-pattern invariant is "a replay returns the ORIGINAL rejection,
+// never a fresh re-evaluation." Existing replay tests (replay_of_rejected, E5)
+// replay against an UNCHANGED balance, so the cached path and a re-evaluation
+// are indistinguishable. Here the underlying issue is fixed between attempts
+// (a sibling win tops the account up) — a re-evaluation would now SUCCEED; the
+// cache must still return 100.
 
 describe('process_d8_cached_rejection_changed_state', () => {
   let U: string
@@ -2836,7 +2835,7 @@ describe('process_d8_cached_rejection_changed_state', () => {
 
     // Step 3: replay the ORIGINAL bet (same action_id, same payload, same HMAC).
     // A re-evaluation against the now-600 balance would APPLY (200 ≤ 600) and
-    // return 200. D8 requires the cached rejection: still 400/100, exact bytes.
+    // return 200. The cached rejection is required: still 400/100, exact bytes.
     const res3 = await post(betReq.rawBody, betReq.authHeader)
     expect(res3.statusCode).toBe(400)
     expect(res3.body).toBe(
@@ -2865,10 +2864,10 @@ describe('process_d8_cached_rejection_changed_state', () => {
 
 // ───────────────── code 204 — win-sum overflow branch ────────────────────
 //
-// audit-3 FIX 3 (MEDIUM): the route guard is `totalBet > MAX_SAFE ||
-// totalWin > MAX_SAFE`. process_validation_matrix only exercises the bet
-// branch. This covers the win OR-branch (each amount ≤ MAX_SAFE so Ajv passes;
-// only the per-type SUM trips the guard → 204, no rows persisted).
+// The route guard is `totalBet > MAX_SAFE || totalWin > MAX_SAFE`.
+// process_validation_matrix only exercises the bet branch. This covers the
+// win OR-branch (each amount ≤ MAX_SAFE so Ajv passes; only the per-type SUM
+// trips the guard → 204, no rows persisted).
 
 describe('process_win_sum_overflow', () => {
   const U = `winovf-${Date.now()}`
@@ -2914,15 +2913,15 @@ describe('process_win_sum_overflow', () => {
   })
 })
 
-// ───────── in-batch rollback-of-a-sibling-rollback (audit-3 FIX 5) ────────
+// ───────── in-batch rollback-of-a-sibling-rollback ────────────────────────
 //
-// FIX 5 (MEDIUM): a batch [rollback r1→b1(applied), rollback r2→r1]. r2's
-// target is r1, a NEW rollback being inserted in THIS batch. D29 ("no undo the
-// undo") requires r2 → 201. The resolution walk must register an applied
-// rollback's OWN action_id as an in-batch target so a sibling rollback-of-the-
-// rollback resolves it as actionType='rollback' → classifier 201. r1 still
-// succeeds, so the batch is a partial_success (200): r1 applied (tx_id set),
-// r2 rejected/201 (tx_id null — the OPEN-3 implicit signal, as in J3).
+// A batch [rollback r1→b1(applied), rollback r2→r1]. r2's target is r1, a NEW
+// rollback being inserted in THIS batch. "No undo the undo" requires r2 → 201.
+// The resolution walk must register an applied rollback's OWN action_id as an
+// in-batch target so a sibling rollback-of-the-rollback resolves it as
+// actionType='rollback' → classifier 201. r1 still succeeds, so the batch is a
+// partial_success (200): r1 applied (tx_id set), r2 rejected/201 (tx_id null,
+// as in J3).
 
 describe('process_in_batch_rollback_of_rollback', () => {
   let U: string
@@ -2983,20 +2982,17 @@ describe('process_in_batch_rollback_of_rollback', () => {
   })
 })
 
-// ───────────────── D1 cross-round exploit — DOCUMENTED KNOWN GAP ──────────
+// ───────────────── cross-round exploit — DOCUMENTED KNOWN GAP ─────────────
 //
-// audit-3 FIX 7 — closes the CLAUDE.md requirement
-//   "[ ] Cross-round exploit documented as known gap with failing test".
-//
-// THE GAP (decisions.md D1, Story 1 — spec-literal): rollback is per-action
-// only. A provider can bet → rollback that bet → then WIN on the SAME game_id
-// in separate requests; the user is credited for a round they never paid for.
-// Our implementation accepts this by design (D1): the spec defines per-action
-// rollback (§2.1) and is silent on cross-round reconciliation; adding a "win
-// requires a surviving applied bet for this game_id" rule would break
-// legitimate free-spin / bonus-credit / promotional flows (D1 alternatives
-// rejected). In production a wallet-level reconciliation layer — OUTSIDE the
-// aggregator's responsibility — would reject the unpaid win.
+// THE GAP (spec-literal): rollback is per-action only. A provider can bet →
+// rollback that bet → then WIN on the SAME game_id in separate requests; the
+// user is credited for a round they never paid for. Our implementation accepts
+// this by design: the spec defines per-action rollback (spec §2.1) and is
+// silent on cross-round reconciliation; adding a "win requires a surviving
+// applied bet for this game_id" rule would break legitimate free-spin /
+// bonus-credit / promotional flows. In production a wallet-level
+// reconciliation layer — OUTSIDE the aggregator's responsibility — would
+// reject the unpaid win.
 //
 // This test encodes the SECURE behavior a reconciliation layer would enforce
 // (the cross-round win is rejected). It is wrapped in `test.fails` because our
@@ -3021,7 +3017,7 @@ describe('process_d1_cross_round_known_gap', () => {
     await app.close()
   })
 
-  // EXPECTED TO FAIL — documents the D1 cross-round exploit as a known gap.
+  // EXPECTED TO FAIL — documents the cross-round exploit as a known gap.
   test.fails('d1_cross_round_exploit_documented_as_known_gap', async () => {
     const BET = 'd1c00000-0000-4000-8000-000000000001'
     const RBK = 'd1c01111-1111-4111-8111-000000000002'
@@ -3046,18 +3042,19 @@ describe('process_d1_cross_round_known_gap', () => {
     const w = sign({ ...env(), actions: [{ action: 'win', action_id: WIN, amount: 500 }] })
     const winRes = await post(w.rawBody, w.authHeader)
 
-    // SECURE behavior (NOT implemented per D1): the unpaid cross-round win is
-    // rejected. This assertion fails today — that failure IS the documentation.
+    // SECURE behavior (NOT implemented by design): the unpaid cross-round win
+    // is rejected. This assertion fails today — that failure IS the
+    // documentation.
     expect(winRes.statusCode).toBe(400)
   })
 })
 
-// ───────────── partial-success batch REPLAY (audit-3 FIX 8) ───────────────
+// ───────────── partial-success batch REPLAY ───────────────────────────────
 //
-// FIX 8 (MEDIUM): a partial-success batch (one applied + one rejected/201)
-// replayed VERBATIM must echo each row's original tx_id (applied) or null
-// (rejected), with NO balance change. Replay coverage previously existed only
-// for all-applied (all_replays_all_applied) and all-rejected (E5).
+// A partial-success batch (one applied + one rejected/201) replayed VERBATIM
+// must echo each row's original tx_id (applied) or null (rejected), with NO
+// balance change. (Complements the all-applied all_replays_all_applied and
+// all-rejected E5 replay coverage.)
 
 describe('process_partial_success_replay', () => {
   let U: string
@@ -3140,9 +3137,9 @@ describe('process_partial_success_replay', () => {
   })
 })
 
-// ═══════════════ audit-3 LOW/NIT coverage cleanup (tests only) ════════════
+// ═══════════════ additional coverage ══════════════════════════════════════
 
-// L1 — known user, UNKNOWN currency, on the /process (actions) path.
+// Known user, UNKNOWN currency, on the /process (actions) path.
 // Extends balance.spec.ts → same_user_different_currency (lookup-only) to the
 // actions-present code path: findForUpdate misses the composite key → 103.
 describe('process_l1_unknown_currency_actions', () => {
@@ -3173,11 +3170,10 @@ describe('process_l1_unknown_currency_actions', () => {
   })
 })
 
-// L2 — CLARIFYING: same action_id sent sequentially to two currency accounts
-// of the SAME user. action_id is a global PK (D7) and the classifier scopes
-// the replay identity by (userId, currency), so the second request is NOT a
-// replay — it is an idempotency conflict (422/200). The audit's "both succeed"
-// framing was wrong; the test name records the real behavior.
+// Same action_id sent sequentially to two currency accounts of the SAME user.
+// action_id is a global PK and the classifier scopes the replay identity by
+// (userId, currency), so the second request is NOT a replay — it is an
+// idempotency conflict (422/200). The test name records the real behavior.
 describe('process_l2_cross_currency_same_action_id', () => {
   const U = `l2-${Date.now()}`
   const X = '12000000-0000-4000-8000-00000000000c'
@@ -3236,7 +3232,7 @@ describe('process_l2_cross_currency_same_action_id', () => {
   })
 })
 
-// L5 — replay of a noop_matched_pre_rollback bet echoes its original tx_id.
+// Replay of a noop_matched_pre_rollback bet echoes its original tx_id.
 describe('process_l5_noop_matched_replay', () => {
   const U = `l5-${Date.now()}`
   const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
@@ -3287,7 +3283,7 @@ describe('process_l5_noop_matched_replay', () => {
   })
 })
 
-// L6 — balance reaching EXACTLY MAX_SAFE_INTEGER succeeds (the boundary; one
+// Balance reaching EXACTLY MAX_SAFE_INTEGER succeeds (the boundary; one
 // more would trip balance_overflow / 204).
 describe('process_l6_balance_max_safe_boundary', () => {
   const U = `l6-${Date.now()}`
@@ -3330,7 +3326,7 @@ describe('process_l6_balance_max_safe_boundary', () => {
   })
 })
 
-// L7 — a bet on (user, USD) never reads or writes (user, EUR).
+// A bet on (user, USD) never reads or writes (user, EUR).
 describe('process_l7_cross_currency_independence', () => {
   const U = `l7-${Date.now()}`
   beforeEach(async () => {
@@ -3373,7 +3369,7 @@ describe('process_l7_cross_currency_independence', () => {
   })
 })
 
-// N1 — "no undo the undo" extends to chains: rollback³ still 201.
+// "No undo the undo" extends to chains: rollback³ still 201.
 describe('process_n1_rollback_chain_length_3', () => {
   const U = `n1-${Date.now()}`
   const env = { user_id: U, currency: 'USD', game: GAME, game_id: GAME_ID, finished: true }
@@ -3410,7 +3406,7 @@ describe('process_n1_rollback_chain_length_3', () => {
   })
 })
 
-// N2 — 3× the same action_id in one batch (existing dedupe test uses 2×).
+// 3× the same action_id in one batch (existing dedupe test uses 2×).
 describe('process_n2_triple_duplicate_action_id', () => {
   const U = `n2-${Date.now()}`
   beforeEach(async () => {
@@ -3444,9 +3440,9 @@ describe('process_n2_triple_duplicate_action_id', () => {
   })
 })
 
-// N3 — same action_id+amount, DIFFERENT game_id → replay (D38: envelope
-// fields excluded from the replay identity tuple). Integration variant of the
-// existing unit test payload_identity_excludes_envelope_fields.
+// Same action_id+amount, DIFFERENT game_id → replay (envelope fields excluded
+// from the replay identity tuple). Integration variant of the existing unit
+// test payload_identity_excludes_envelope_fields.
 describe('process_n3_gameid_excluded_from_identity', () => {
   const U = `n3-${Date.now()}`
   const X = '13000000-0000-4000-8000-00000000000a'

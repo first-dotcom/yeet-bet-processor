@@ -1,9 +1,8 @@
-// audit-3 FIX 6 (MEDIUM): the money-rendering boundary. stringifyWithBigInt is
-// the single serializer that turns a BigInt balance into a JSON number at the
-// response edge (D13). It was only exercised indirectly with small values
-// (max asserted ≈ 74M). This locks the boundary behavior: bare number (never a
-// string), no precision loss up to MAX_SAFE, and a RangeError throw beyond it
-// (the pre-write D39 guard means a real response never reaches this throw).
+// The money-rendering boundary. stringifyWithBigInt is the single serializer
+// that turns a BigInt balance into a JSON number at the response edge. This
+// locks the boundary behavior: bare number (never a string), no precision loss
+// up to MAX_SAFE, and a RangeError throw beyond it (the pre-write balance guard
+// means a real response never reaches this throw).
 import { describe, expect, test } from 'vitest'
 import { stringifyWithBigInt } from '../../../src/lib/bigint-json.js'
 
@@ -30,8 +29,8 @@ describe('stringify_with_bigint', () => {
 
   test('throws_range_error_above_max_safe', () => {
     // Locked behavior: beyond the safe-integer range the replacer throws a
-    // RangeError. D39's pre-write guard ensures a real success response can
-    // never carry such a balance, so this throw is a defensive backstop.
+    // RangeError. The pre-write balance guard ensures a real success response
+    // can never carry such a balance, so this throw is a defensive backstop.
     expect(() => stringifyWithBigInt({ balance: MAX + 1n })).toThrow(RangeError)
     expect(() => stringifyWithBigInt({ balance: -(MAX + 1n) })).toThrow(RangeError)
   })

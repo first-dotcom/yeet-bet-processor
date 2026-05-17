@@ -217,11 +217,11 @@ describe('health_endpoint', () => {
   })
 })
 
-// ───────────── N5/N6 — empty / absent digest after scheme (audit-3 NIT) ───
+// ───────────── empty / absent digest after scheme ────────────────────────
 //
 // Integration coverage for the empty-digest cases (unit hmac.spec.ts covers
 // length/charset variants but not these at the HTTP boundary). Both → 403,
-// empty body (the spec §3 / D-class auth exception — never {code,message}).
+// empty body (the spec §3 auth exception — never {code,message}).
 
 describe('hmac_empty_digest_cases', () => {
   test('scheme_space_empty_digest_returns_403', async () => {

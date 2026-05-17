@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 // scripts/seed-bench.ts
 //
-// Bulk-inserts time-distributed `actions` for the RTP benchmark scenarios
-// (decisions.md#D45 §6). Self-seeds parent accounts FK-safe, ~1 distinct
-// game_id per round, created_at spread evenly across a configurable day-span
+// Bulk-inserts time-distributed `actions` for the RTP benchmark scenarios.
+// Self-seeds parent accounts FK-safe, ~1 distinct game_id per round,
+// created_at spread evenly across a configurable day-span
 // (≤ RTP_MAX_RANGE_DAYS), a realistic status mix so the `actions_rtp_idx`
 // partial predicate actually prunes, all CHECK constraints satisfied.
 //
 // DELIBERATELY bypasses the wallet service (no /process, no balance math) —
 // this seed exists ONLY to give the RTP queries a realistic row population
 // and query plan. Wallet/balance CORRECTNESS is covered by the test suite
-// (385 tests) and the f1 game runner; it is explicitly NOT this script's job.
+// and the game runner; it is explicitly NOT this script's job.
 //
-// Status mix per round (exact, cycled by a round counter — D45 §6):
+// Status mix per round (exact, cycled by a round counter):
 //   0–69  (70%)  applied bet + applied win        → counts to rounds/total_*
 //   70–79 (10%)  applied bet, then bet rolled_back + a rollback row
 //                                                  → rolled_back_bet_total
@@ -40,7 +40,7 @@ const BALANCE = 1_000_000n
 const CHUNK = 1000
 const BET_AMOUNT = 100n
 const WIN_AMOUNT = 190n
-// D44 §4 — RTP windows are capped at RTP_MAX_RANGE_DAYS (default 90). A spread
+// RTP windows are capped at RTP_MAX_RANGE_DAYS (default 90). A spread
 // wider than the cap would seed rows the RTP endpoint can never query in one
 // call, so clamp here.
 const MAX_DAY_SPREAD = 90
@@ -96,7 +96,7 @@ function parseArgs(argv: string[]): BenchConfig {
 
 type ActionRow = typeof actions.$inferInsert
 
-// One round (one distinct game_id) → 1–3 action rows per the D45 §6 mix.
+// One round (one distinct game_id) → 1–3 action rows per the status mix above.
 function buildRoundRows(
   userId: string,
   userIndex: number,

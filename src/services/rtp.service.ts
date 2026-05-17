@@ -49,9 +49,9 @@ export function decodeCursor(cursor: string): { userId: string; currency: string
 
 // ─────────────────────────── time validation ────────────────────────────────
 // MIRROR: `src/schemas/rtp.ts` `ISO_8601_REGEX` encodes the SAME grammar for
-// boundary validation (char-class form, no captures). The duplication is the
-// deliberate N1 choice (phase-e self-audit) — validation vs field-capture
-// serve different purposes; keep the two grammars in sync.
+// boundary validation (char-class form, no captures). The duplication is
+// deliberate — validation vs field-capture serve different purposes; keep the
+// two grammars in sync.
 const ISO_CAPTURE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/
 
@@ -94,9 +94,9 @@ export function validateTimeRange(
   if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
     throw new InvalidTimeRangeError()
   }
-  // Reject day-overflow V8 silently rolled over (D44 §5). Runs before the
-  // from≥to check so a rolled-over date cannot mask as an ordering error
-  // (the sub-commit-1 false-coverage lesson).
+  // Reject a day-overflow date that the Date constructor silently rolled over
+  // (e.g. Feb 30 → Mar 2). Runs before the from≥to check so a rolled-over date
+  // cannot mask as an ordering error.
   assertRealCalendarDate(from)
   assertRealCalendarDate(to)
   if (fromDate.getTime() >= toDate.getTime()) {

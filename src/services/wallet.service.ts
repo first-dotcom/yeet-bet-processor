@@ -37,7 +37,7 @@ type Verdict =
   | { kind: 'mismatch' }
 
 // Effective target view used by the rollback state machine. Sourced from a
-// committed row OR overlaid by an earlier in-batch action/transition (Q4).
+// committed row OR overlaid by an earlier in-batch action/transition.
 interface TargetView {
   actionType: ActionType
   amount: bigint | null
@@ -46,8 +46,8 @@ interface TargetView {
   status: ActionStatus
 }
 
-// b5-redux (Q2 state machine). Balance-independent — depends only on the
-// target view + pending claims, never on balance.
+// Rollback state machine classification. Balance-independent — depends only on
+// the target view + pending claims, never on balance.
 type RollbackClass =
   | {
       kind: 'applied'
@@ -74,9 +74,9 @@ interface NewPlan {
 // Internal tx-callback outcome. Every terminal TxResult kind passes straight
 // through; the `committed` intermediate carries the persisted state to the
 // post-commit transactions builder. Splitting it this way keeps the
-// transactions-array assertions OUTSIDE the tx (patterns.md
-// "only-23505-throws-in-tx") — a post-commit throw can no longer roll back the
-// audit/rejection rows, so D8 idempotency-replay history is preserved.
+// transactions-array assertions OUTSIDE the tx — a post-commit throw can no
+// longer roll back the audit/rejection rows, so idempotency-replay history is
+// preserved.
 interface TxCommitted {
   kind: 'committed'
   balance: bigint
@@ -94,7 +94,7 @@ function indexByActionId(rows: ActionRecord[]): Map<string, ActionRecord> {
   return new Map(rows.map((r) => [r.actionId, r]))
 }
 
-// Q4: the cross-account 23505/actions_pkey race is the ONLY in-tx failure we
+// The cross-account 23505/actions_pkey race is the ONLY in-tx failure we
 // translate. Postgres has already aborted the tx (nothing committed).
 function isUniqueViolationOnActionsPk(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
@@ -102,7 +102,7 @@ function isUniqueViolationOnActionsPk(err: unknown): boolean {
   return e.code === '23505' && e.constraint === 'actions_pkey'
 }
 
-// b5-redux (Q2) — canonical check order: not-found → scope(202) → type(201) →
+// Canonical check order: not-found → scope(202) → type(201) →
 // status≠applied(202) → apply. Order prevents a cross-account state oracle.
 function classifyRollback(
   originalActionId: string,
@@ -112,7 +112,9 @@ function classifyRollback(
 ): RollbackClass {
   const t = resolveTarget(originalActionId)
   if (!t) {
-    if (hasPendingClaim(originalActionId)) return { kind: 'reject', code: 202 } // D30 item 3
+    // A pending claim on this id means an earlier in-batch/committed rollback
+    // already pre-rolled it back; a second rollback of the same id is rejected.
+    if (hasPendingClaim(originalActionId)) return { kind: 'reject', code: 202 }
     return { kind: 'pre_pending' }
   }
   if (t.userId !== env.userId || t.currency !== env.currency) return { kind: 'reject', code: 202 }
@@ -127,10 +129,10 @@ function classifyRollback(
 export async function processActions(db: Db, params: ProcessActionsParams): Promise<TxResult> {
   const { envelope, actions } = params
 
-  // baseInsert generalized for rollback (Q6): rollback rows carry NO client
+  // baseInsert generalized for rollback: rollback rows carry NO client
   // amount — applied rollback persists the TARGET's amount, all other rollback
   // rows persist NULL; original_action_id is set on rollback rows only. game/
-  // game_id/finished are envelope-level (D38).
+  // game_id/finished are envelope-level.
   const baseInsert = (
     plan: NewPlan,
     statusOverride?: ActionStatus,
@@ -180,12 +182,12 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         .filter((a): a is Extract<Action, { action: 'rollback' }> => a.action === 'rollback')
         .map((a) => a.original_action_id)
 
-      // Lookup A (Q4 OPEN-4): one widened SELECT — classifier rows (incoming
+      // Lookup A: one widened SELECT — classifier rows (incoming
       // action_ids) ∪ rollback target rows (original_action_ids).
       const lookupAIds = [...new Set([...actions.map((a) => a.action_id), ...rollbackOriginalIds])]
       const byActionId = indexByActionId(await findActionsByIds(tx, lookupAIds))
 
-      // Lookup B (Q3 OPEN-1): scope-filtered committed pre_rollback_pending
+      // Lookup B: scope-filtered committed pre_rollback_pending
       // rows whose originalActionId ∈ (bet/win action_ids ∪ rollback originals).
       const betWinIncomingIds = actions
         .filter((a) => a.action === 'bet' || a.action === 'win')
@@ -200,7 +202,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         pendingRows.map((r) => r.originalActionId).filter((x): x is string => x !== null),
       )
 
-      // Pre-pass classifier (Q10 action-type-discriminated identity tuple).
+      // Pre-pass classifier (action-type-discriminated identity tuple).
       const verdicts: Verdict[] = actions.map((a) => {
         const stored = byActionId.get(a.action_id)
         if (!stored) return { kind: 'new', action: a }
@@ -235,8 +237,8 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         return { kind: 'insufficient_funds', rejectedActions }
       }
 
-      // C4 row 4c: all-REPLAY and every stored row 'rejected' → cached
-      // rejection echoing the original code (100 or 201/202). The
+      // All-REPLAY and every stored row 'rejected' → cached rejection echoing
+      // the original code (100 or 201/202). The
       // `replays.length === verdicts.length` clause is implied by
       // `newVerdicts.length === 0` here (the mismatch guard above already
       // returned, so verdicts = news ∪ replays) — kept explicit/defensive.
@@ -282,7 +284,11 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
               action: a,
               status: 'noop_matched_pre_rollback',
               errorCode: null,
-              applyTx: true, // Q1
+              // applyTx:true so the row is assigned a fresh tx_id at insert —
+              // spec scenarios I/J show non-null tx_ids on the wire and the
+              // classifier echoes the stored tx_id on replay, so it must be
+              // deterministic from insert time.
+              applyTx: true,
               derivedAmount: null,
               delta: 0n,
             })
@@ -315,17 +321,17 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
           if (cls.kind === 'applied') {
             // classifyRollback already resolved + snapshotted the target;
             // reuse it. No second resolve, no dead guard — targetView is
-            // non-null by construction on the applied branch (E5 snapshot).
+            // non-null by construction on the applied branch.
             inBatchTargets.set(cls.targetActionId, {
               ...cls.targetView,
               status: 'rolled_back',
             })
-            // audit-3 FIX 5: an applied rollback is itself a rollback row.
-            // Register its OWN action_id as an in-batch target so a sibling
+            // An applied rollback is itself a rollback row. Register its OWN
+            // action_id as an in-batch target so a sibling
             // rollback-of-this-rollback later in the same batch resolves it as
-            // actionType='rollback' → classifyRollback returns 201 (D29 "no
-            // undo the undo"), instead of silently recording it as a
-            // pre_rollback_pending (the audit-3 FIX 5 defect).
+            // actionType='rollback' → classifyRollback returns 201 (no
+            // undo the undo), instead of silently recording it as a
+            // pre_rollback_pending.
             inBatchTargets.set(a.action_id, {
               actionType: 'rollback',
               amount: cls.targetAmount,
@@ -350,7 +356,10 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
               action: a,
               status: 'pre_rollback_pending',
               errorCode: null,
-              applyTx: true, // Q1
+              // applyTx:true so the row gets a fresh tx_id at insert (the
+              // wire shows non-null tx_ids; replay must echo it
+              // deterministically).
+              applyTx: true,
               derivedAmount: null,
               delta: 0n,
             })
@@ -360,7 +369,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
               action: a,
               status: 'rejected',
               errorCode: cls.code,
-              applyTx: false, // D8 — rejected rows have no tx_id
+              applyTx: false, // rejected rows have no tx_id
               derivedAmount: null,
               delta: 0n,
             })
@@ -368,7 +377,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         }
       }
 
-      // Pass 1 — funding gate. Σ amount over NEW *applied bets* only (Q5b).
+      // Pass 1 — funding gate. Σ amount over NEW *applied bets* only.
       // noop bets, replay bets, wins, rollbacks all contribute 0.
       const totalBet = plans.reduce(
         (s, p) =>
@@ -378,7 +387,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         0n,
       )
 
-      // rejectAllNew: flatten NEW → rejected/100, EXCEPT D30.5 matched-noop
+      // rejectAllNew: flatten NEW → rejected/100, EXCEPT matched-noop
       // rows which persist as noop_matched_pre_rollback (a non-event cannot be
       // rejected for insufficient funds).
       const rejectAllNew = async (): Promise<TxResult> => {
@@ -409,8 +418,8 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
         if (running < 0n) return rejectAllNew()
       }
 
-      // D39 balance-range guard — BEFORE any write. Now reachable via a
-      // rollback-of-bet credit. Nothing persisted (parity with E4).
+      // Balance-range guard — BEFORE any write. Reachable via a
+      // rollback-of-bet credit. Nothing persisted.
       if (running > MAX_SAFE) return { kind: 'balance_overflow' as const }
 
       // Persist NEW rows in request order; THEN flip targets rolled_back (so a
@@ -429,7 +438,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
       const targetIds = orderedPlans
         .map((p) => p.targetActionId)
         .filter((x): x is string => x !== undefined)
-      if (targetIds.length > 0) await markRolledBack(tx, targetIds) // BUG-8 guard
+      if (targetIds.length > 0) await markRolledBack(tx, targetIds)
       if (running !== preBatchBalance) {
         await updateBalance(tx, envelope.userId, envelope.currency, running)
       }
@@ -438,7 +447,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
       const anyNewRejected = plans.some((p) => p.status === 'rejected')
       const anyReplayNonRejected = replays.some((v) => v.stored.status !== 'rejected')
 
-      // C4 row 4b: every NEW row rejected (201/202), nothing else surviving →
+      // Every NEW row rejected (201/202), nothing else surviving →
       // route throws the FIRST rejected row's code (request order).
       if (!anyNewNonRejected && !anyReplayNonRejected && anyNewRejected) {
         const first = orderedPlans.find((p) => p.status === 'rejected')
@@ -451,8 +460,8 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
       // Hand the persisted state to the post-commit builder. The
       // transactions-array construction (with its internal-invariant
       // assertions) runs OUTSIDE the tx so a defensive throw cannot roll back
-      // the audit/rejection rows already inserted above (patterns.md
-      // "only-23505-throws-in-tx"; preserves D8 idempotency-replay history).
+      // the audit/rejection rows already inserted above (preserves
+      // idempotency-replay history).
       return {
         kind: 'committed' as const,
         balance: running,
@@ -471,7 +480,7 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
   // Post-commit (tx already durably committed): build the response
   // transactions in request order. A throw here surfaces as a 500 WITHOUT
   // rolling back the committed rows — the assertions flag a real internal bug
-  // while keeping idempotency-replay history intact (D8).
+  // while keeping idempotency-replay history intact.
   const insertedMap = indexByActionId(outcome.insertedRows)
   const transactions = outcome.verdicts.map((v) => {
     if (v.kind === 'replay') return toActionResult(v.stored)
@@ -485,8 +494,8 @@ export async function processActions(db: Db, params: ProcessActionsParams): Prom
     return toActionResult(inserted)
   })
 
-  // partial_success ≡ success on the wire (Q8 4a); rejected rows already carry
-  // tx_id:null (applyTx:false) — the implicit OPEN-3 signal.
+  // partial_success ≡ success on the wire; rejected rows already carry
+  // tx_id:null (applyTx:false) — the implicit per-row failure signal.
   return {
     kind: outcome.anyNewRejected ? ('partial_success' as const) : ('success' as const),
     balance: outcome.balance,

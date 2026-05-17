@@ -1,25 +1,24 @@
 #!/usr/bin/env node
-// scripts/benchmark.ts  (replaces the audit-4 N3 fail-loud stub)
+// scripts/benchmark.ts
 //
-// Autocannon performance benchmark — decisions.md#D19 (targets) + #D45 §5/§8/§9
-// (methodology + miss tree). Per scenario: 30s warmup (discarded) + 60s measure
-// (captured), 100 connections; evaluate vs D19; write benchmark-results.md.
+// Autocannon performance benchmark — performance targets + methodology.
+// Per scenario: 30s warmup (discarded) + 60s measure (captured), 100
+// connections; evaluate vs targets; write benchmark-results.md.
 //
-// D45 §5 AMENDMENT (f2 implementation, user-approved). The locked design was a
-// large pre-signed body pool, premised on "autocannon cannot HMAC-sign on the
-// fly". That premise is FALSE — autocannon's per-request `setupRequest(req)`
-// hook runs in-process. The pre-signed pool also OOM'd in practice: autocannon
-// builds the FULL requests array's buffers in EACH connection's RequestIterator
-// before setupClient swaps the slice, so a 144k-entry pool × 100 connections
+// Write scenarios sign a fresh body per request in-process rather than using
+// a pre-signed body pool. A large pre-signed pool OOMs: autocannon builds the
+// FULL requests array's buffers in EACH connection's RequestIterator before
+// setupClient swaps the slice, so a 144k-entry pool × 100 connections
 // exhausted the JS heap (evidence: scenario-1 maxRps≈1854 → pool=144612 →
-// V8 "heap out of memory"). RESOLUTION: write scenarios sign on the fly via
+// V8 "heap out of memory"). And the premise that "autocannon cannot HMAC-sign
+// on the fly" is false — its per-request `setupRequest(req)` hook runs
+// in-process. So write scenarios sign on the fly via
 // `requests:[{ setupRequest }]` — O(1) memory, no pool, no calibration (its
 // only purpose was pool sizing), and EVERY request is a guaranteed-unique real
 // write (fresh action_id) so warmup can never contaminate measure. Trade-off,
 // documented: HMAC compute is now INSIDE the measured path (a per-request
 // SHA-256 over ~220 B ≈ sub-microsecond — negligible vs a Postgres tx, and
-// arguably more honest: it is real per-request server-adjacent work). See the
-// D45 §5 amendment block in decisions.md.
+// arguably more honest: it is real per-request server-adjacent work).
 
 import 'dotenv/config'
 import { randomUUID } from 'node:crypto'
@@ -145,7 +144,7 @@ function rtpWindow(cfg: BenchConfig): { from: string; to: string } {
 }
 
 // autocannon request whose setupRequest signs a FRESH unique body per call
-// (O(1) memory, every request a real unique write — D45 §5 amendment).
+// (O(1) memory, every request a real unique write).
 // biome-ignore lint/suspicious/noExplicitAny: autocannon ships no types
 function signOnTheFly(cfg: BenchConfig, path: string, payload: () => object): any {
   return [
@@ -220,7 +219,7 @@ interface SignedReq {
 
 // Apply N unique bodies ONCE (real writes), then return them as a fixed
 // requests array. autocannon cycles it → every send re-uses an
-// already-applied action_id → the D8 cached idempotency path (scenario 3's
+// already-applied action_id → the cached idempotency path (this scenario's
 // intent). N is small (default 2000) so memory is trivial.
 async function buildReplayCorpus(cfg: BenchConfig): Promise<SignedReq[]> {
   const path = '/aggregator/takehome/process'
@@ -256,7 +255,7 @@ async function buildReplayCorpus(cfg: BenchConfig): Promise<SignedReq[]> {
   return corpus
 }
 
-// ---- evaluation (D19 + D45 §9) -----------------------------------------
+// ---- evaluation (performance targets + miss tree) ----------------------
 
 type Verdict = 'PASS' | 'BORDERLINE' | 'MISS-DOCUMENT' | 'DEFECT' | 'ESCALATE' | 'INFO'
 

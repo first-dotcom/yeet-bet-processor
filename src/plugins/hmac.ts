@@ -13,7 +13,7 @@ const httpError = (statusCode: number, message: string): Error =>
 const hmac: FastifyPluginAsync<HmacPluginOptions> = async (fastify, opts) => {
   const { secret } = opts
 
-  // D24: drop ALL default parsers, then register only application/json so any
+  // Drop ALL default parsers, then register only application/json so any
   // non-JSON content-type hits the wildcard rejector below. This prevents the
   // HMAC verifier (registered only on application/json) from being bypassed by
   // a request that exploits Fastify's default text/plain parser.
@@ -36,7 +36,7 @@ const hmac: FastifyPluginAsync<HmacPluginOptions> = async (fastify, opts) => {
   // Registered AFTER the exact match so Fastify prefers application/json for
   // JSON requests and only routes non-JSON traffic here. Using
   // UnsupportedMediaTypeError (a DomainError) routes through the consolidated
-  // error handler, producing the standard {code,message} envelope (BUG-6 fix).
+  // error handler, producing the standard {code,message} envelope.
   fastify.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, _body, parseDone) => {
     parseDone(new UnsupportedMediaTypeError(), undefined)
   })

@@ -1,9 +1,9 @@
-// audit-3 FIX 9 (MEDIUM): the request body-size limit (config
-// REQUEST_BODY_LIMIT_BYTES, wired via buildApp({bodyLimit})) had no boundary
-// test. Fastify enforces bodyLimit during the raw-body read — BEFORE the
-// application/json HMAC content-type parser runs — so an over-limit request is
-// rejected with 413 (FST_ERR_CTP_BODY_TOO_LARGE) and the HMAC verifier never
-// executes. These pin at-limit (routes normally) vs over-limit (413).
+// The request body-size limit (config REQUEST_BODY_LIMIT_BYTES, wired via
+// buildApp({bodyLimit})). Fastify enforces bodyLimit during the raw-body read
+// — BEFORE the application/json HMAC content-type parser runs — so an
+// over-limit request is rejected with 413 (FST_ERR_CTP_BODY_TOO_LARGE) and the
+// HMAC verifier never executes. These pin at-limit (routes normally) vs
+// over-limit (413).
 import type { FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { buildApp } from '../../src/server.js'
@@ -12,9 +12,9 @@ import { signRequestBody } from '../fixtures/hmac.js'
 
 const TEST_DB_URL = testDatabaseUrl()
 const TEST_SECRET = 'limits-test-secret'
-// audit-4 L6 capped game_id at maxLength:256, so a valid balance-lookup body
-// padded via game_id tops out at ~fixed(51)+256 ≈ 307 bytes. LIMIT=256 keeps
-// the padded body a VALID lookup (game_id ≤ 256) while still exercising the
+// game_id is capped at maxLength:256, so a valid balance-lookup body padded
+// via game_id tops out at ~fixed(51)+256 ≈ 307 bytes. LIMIT=256 keeps the
+// padded body a VALID lookup (game_id ≤ 256) while still exercising the
 // at-limit (200) vs over-limit (413) body-size boundary — the boundary
 // behavior is value-independent; only the construction must respect the cap.
 const LIMIT = 256
@@ -23,9 +23,9 @@ const LIMIT_USER = 'limuser'
 
 // Build a balance-lookup body of EXACTLY `bytes` length by padding `game_id`
 // (BalanceLookupEnvelope tolerates+ignores it; UserId/Currency are too tightly
-// capped to pad). game_id is now bounded (L6, maxLength:256), so LIMIT must
-// stay ≤ ~307 for the padded body to remain schema-valid. All ASCII → 1
-// byte/char, so body length is linear in the pad size.
+// capped to pad). game_id is bounded (maxLength:256), so LIMIT must stay ≤
+// ~307 for the padded body to remain schema-valid. All ASCII → 1 byte/char,
+// so body length is linear in the pad size.
 function bodyOfExactBytes(bytes: number): string {
   const make = (gid: string) =>
     JSON.stringify({ user_id: LIMIT_USER, currency: 'USD', game_id: gid })
@@ -92,19 +92,18 @@ describe('request_body_limit_boundary', () => {
   })
 })
 
-// ───────────── production body limit vs maxItems:100 (audit-4 M1) ─────────
+// ───────────── production body limit vs maxItems:100 ─────────────────────
 //
-// audit-4 M1: the validation.spec.ts maxItems tests run against Fastify's
-// 1 MB DEFAULT bodyLimit (buildApp omits bodyLimit there), so a 1000-action
-// (~79 KB) batch reaches the schema → maxItems:100 → 400. In PRODUCTION the
-// entrypoint wires config.REQUEST_BODY_LIMIT_BYTES (default 65536), so the
-// same body is rejected at 413 BEFORE the parser/HMAC/schema ever run — the
-// order D42 originally claimed ("schema cap trips before 413") is
-// body-size-dependent, not absolute. These pin the real production boundary.
+// The validation.spec.ts maxItems tests run against Fastify's 1 MB DEFAULT
+// bodyLimit (buildApp omits bodyLimit there), so a 1000-action (~79 KB) batch
+// reaches the schema → maxItems:100 → 400. In PRODUCTION the entrypoint wires
+// config.REQUEST_BODY_LIMIT_BYTES (default 65536), so the same body is
+// rejected at 413 BEFORE the parser/HMAC/schema ever run — whether the schema
+// cap or the 413 trips first is body-size-dependent, not absolute. These pin
+// the real production boundary.
 //
-// phase d 2/3 (D47): BUG-9 CLOSED — the 413 body is now the project
-// { code, message } envelope (code = HTTP status 413), NOT the Fastify-default
-// {statusCode,error,message}. See patterns.md "Structured-envelope discipline".
+// The 413 body is the project { code, message } envelope (code = HTTP status
+// 413), NOT the Fastify-default {statusCode,error,message}.
 
 describe('production_body_limit_boundary', () => {
   const PROD_LIMIT = 65536 // matches config.ts REQUEST_BODY_LIMIT_BYTES default
@@ -147,8 +146,8 @@ describe('production_body_limit_boundary', () => {
     expect(res.statusCode).toBe(413)
     expect(res.statusCode).not.toBe(403) // HMAC never ran
     expect(res.statusCode).not.toBe(400) // schema never ran
-    // BUG-9 closed: project { code:<number>, message } envelope (code = HTTP
-    // status 413), NOT the Fastify-default {statusCode,error,message}.
+    // Project { code:<number>, message } envelope (code = HTTP status 413),
+    // NOT the Fastify-default {statusCode,error,message}.
     const body = res.json()
     expect(body).toHaveProperty('code', 413)
     expect(typeof body.code).toBe('number')

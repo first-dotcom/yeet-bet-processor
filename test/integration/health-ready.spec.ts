@@ -1,8 +1,8 @@
-// phase d 2/3 (pre-audit LOW 4): /health is liveness-only (always 200,
-// container HEALTHCHECK + boot gate — must NOT depend on the DB, else a
-// transient DB blip makes the orchestrator kill a live process). /ready is the
-// readiness probe and DOES check the DB (drain traffic when the DB is
-// unreachable). This pins both contracts incl. the no-DB not-ready path.
+// /health is liveness-only (always 200, container HEALTHCHECK + boot gate —
+// must NOT depend on the DB, else a transient DB blip makes the orchestrator
+// kill a live process). /ready is the readiness probe and DOES check the DB
+// (drain traffic when the DB is unreachable). This pins both contracts incl.
+// the no-DB not-ready path.
 import type { FastifyInstance } from 'fastify'
 import { afterEach, describe, expect, test } from 'vitest'
 import { buildApp } from '../../src/server.js'

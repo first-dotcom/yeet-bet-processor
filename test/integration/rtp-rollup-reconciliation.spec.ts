@@ -16,9 +16,9 @@ import { type SeedAccount, resetDbForTest, testDatabaseUrl } from '../fixtures/d
 import { type SeedActionRow, seedActions } from '../fixtures/seedActions.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
-// D46-6 — RTP rollup⇄raw RECONCILIATION GATE.
+// RTP rollup⇄raw RECONCILIATION GATE.
 //
-// The authoritative correctness proof that the D46 read overlay (the
+// The authoritative correctness proof that the read overlay (the
 // rollup-interior + raw-edge/recency combine, active when
 // `rtp_refresh_state.backfilled=true`) returns a result BYTE-IDENTICAL to the
 // system's OWN original raw single-pass aggregate (active when
@@ -44,28 +44,27 @@ import { type SeedActionRow, seedActions } from '../fixtures/seedActions.js'
 //      stable user_id,currency order).
 //
 // ONE divergence is pinned (everything else is byte-equal):
-//   • s24 / s24b — cross-HOUR game_id reuse: the INTENDED, irreducible
-//     `d1_cross_round_exploit` / D46 §2 residual (rounds-only; exact for all
-//     legitimate/spec/acceptance/runner/benchmark traffic). Asserted AS a
-//     divergence; not papered over. (The rollup buckets by UTC HOUR — D46
-//     hourly-bucket amendment — so the residual class is now a game_id reused
-//     across distinct UTC HOUR buckets, not across calendar days; same
-//     non-additive `Σ per-bucket COUNT(DISTINCT game_id)` mechanism.)
+//   • cross-HOUR game_id reuse: the INTENDED, irreducible residual (rounds-
+//     only; exact for all legitimate/spec/acceptance/runner/benchmark
+//     traffic). Asserted AS a divergence; not papered over. The rollup buckets
+//     by UTC HOUR, so the residual class is a game_id reused across distinct
+//     UTC HOUR buckets, not across calendar days; same non-additive
+//     `Σ per-bucket COUNT(DISTINCT game_id)` mechanism.
 //
-// s26 — a SECOND, distinct, FIXABLE rollup≠raw bug found by THIS suite, now
-//   FIXED. A user/currency whose only in-window rows are excluded-status
+// A SECOND, distinct, FIXABLE rollup≠raw bug was found by THIS suite and is
+//   now FIXED. A user/currency whose only in-window rows are excluded-status
 //   (rejected / noop_matched_pre_rollback / pre_rollback_pending) is omitted
-//   by the raw query (D44 §16) but used to appear as a PHANTOM all-zero row in
-//   the overlay (the worker staged keys for excluded-status-only buckets →
-//   wrote a zeroed rollup row; the overlay has no zero-row suppression). That
-//   contradicted D46 §1 ("overlay makes every read exact"). The fix: the
-//   worker's `recomputeStaged` upserts now carry a HAVING gate mirroring the
-//   raw predicate exactly, so an excluded-status-only / rollback-only bucket
-//   produces NO rollup row. s26 now asserts the CORRECTED invariant
-//   overlay == raw == []. This was a reconciliation-caught WORKER bug, NOT the
-//   irreducible s24 residual.
+//   by the raw query but used to appear as a PHANTOM all-zero row in the
+//   overlay (the worker staged keys for excluded-status-only buckets → wrote a
+//   zeroed rollup row; the overlay has no zero-row suppression). That
+//   contradicted the overlay-exactness invariant. The fix: the worker's
+//   `recomputeStaged` upserts now carry a HAVING gate mirroring the raw
+//   predicate exactly, so an excluded-status-only / rollback-only bucket
+//   produces NO rollup row. The corresponding scenario now asserts the
+//   CORRECTED invariant overlay == raw == []. This was a reconciliation-caught
+//   WORKER bug, NOT the irreducible cross-hour-reuse residual.
 //
-// Property test: SHIPPED (bottom of file) — fixed fast-check seed + small
+// Property test at the bottom of the file: fixed fast-check seed + small
 // numRuns, unique game_ids per row so the cross-HOUR-reuse residual is
 // excluded by construction and overlay==raw holds exactly.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -84,10 +83,9 @@ let nseq = 0
 const uid = () => `${PFX}-${nseq++}`
 
 // Fixed UTC instants. The worker buckets every row by its OWN created_at UTC
-// HOUR-start (D46 hourly-bucket amendment; D44 §9 — markRolledBack never moves
-// created_at). Scenarios cover a multi-day window AND multi-hour spreads so the
-// slice tiling (interior / startEdge / endEdge / recency) is exercised at HOUR
-// granularity.
+// HOUR-start (markRolledBack never moves created_at). Scenarios cover a
+// multi-day window AND multi-hour spreads so the slice tiling (interior /
+// startEdge / endEdge / recency) is exercised at HOUR granularity.
 const D = (s: string): Date => new Date(s)
 
 let ctx: DbContext
@@ -501,7 +499,7 @@ describe('rtp_rollup_reconciliation_action_shapes', () => {
   })
 
   test('s12_idempotency_replay_inserts_no_row_no_double_count', async () => {
-    // An idempotent replay inserts NO new actions row (Stripe pattern, D8) —
+    // An idempotent replay inserts NO new actions row (Stripe pattern) —
     // the worker sees nothing new. Re-refreshing over the same data must NOT
     // double any total (recompute-overwrite). Overlay==raw throughout.
     const u = uid()
@@ -696,9 +694,9 @@ describe('rtp_rollup_reconciliation_window_slices', () => {
   })
 
   test('s22b_bucket_seam_exactly_on_hour_boundary_and_1ms_after_equals_raw', async () => {
-    // NEW (A5 — A4-reviewer's bucket-seam concern). The ONLY place a hour-
-    // bucket regression could now hide is the boundary between two adjacent
-    // UTC hour buckets: a row whose created_at is EXACTLY a UTC hour boundary
+    // Bucket-seam coverage. The ONLY place a hour-bucket regression could now
+    // hide is the boundary between two adjacent UTC hour buckets: a row whose
+    // created_at is EXACTLY a UTC hour boundary
     // (T10:00:00.000Z) must bucket into that hour; a row 1 ms LATER
     // (T10:00:00.001Z) must bucket into the SAME hour; and a row 1 ms BEFORE
     // (T09:59:59.999Z) must bucket into the PRIOR hour. This proves the JS
@@ -762,13 +760,13 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
     expect(overlay).toEqual(raw)
     // Same game_id, same UTC hour bucket ⇒ COUNT(DISTINCT game_id)=1 (the
     // rollup row's own distinct count; no cross-HOUR-bucket boundary so the
-    // s24 residual does NOT apply).
+    // cross-hour-reuse residual does NOT apply).
     expect(overlay[0]).toMatchObject({ total_bet: 600n, total_win: 540n, rounds: 1n })
   })
 
   // ───────────────────────────────────────────────────────────────────────────
-  // s24 — THE DOCUMENTED, DETERMINISTIC DIVERGENCE (D46 §2 residual /
-  // `d1_cross_round_exploit` known gap). This is NOT a bug.
+  // THE DOCUMENTED, DETERMINISTIC DIVERGENCE (the cross-hour game_id reuse
+  // residual / `d1_cross_round_exploit` known gap). This is NOT a bug.
   //
   // `rounds` = COUNT(DISTINCT game_id) over a window is mathematically
   // NON-ADDITIVE. The overlay sums per-HOUR-BUCKET (rollup) + per-RANGE (raw)
@@ -777,21 +775,19 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
   // bucket's rollup row counts it once, so the overlay's SUM(rounds) =
   // raw_rounds + (K − 1) for that (user,game) — it OVER-counts by exactly the
   // number of EXTRA reuse buckets. The raw whole-window query COUNT(DISTINCT
-  // game_id) collapses it to 1. (Pre-amendment this residual triggered on
-  // cross-DAY reuse; under the D46 hourly-bucket amendment the boundary is now
-  // a UTC HOUR — the SAME residual class, just a finer bucket. It is STILL
-  // deterministic and STILL ZERO in tests/runner/benchmark/normal play, where
-  // every round uses a UNIQUE game_id.)
+  // game_id) collapses it to 1. (With hourly bucketing the boundary is a UTC
+  // HOUR; the residual is STILL deterministic and STILL ZERO in
+  // tests/runner/benchmark/normal play, where every round uses a UNIQUE
+  // game_id.)
   //
-  // Per D46 §2 the round-entity (`rtp_round`) gives this a clean positive
-  // definition ("a round = a distinct (user,currency,game_id), counted once at
-  // its first applied bet" — equivalently §6-definable as "a round counted
-  // once per (user,currency,bucket) it has an applied bet in"). It is exact
-  // for 100% of legitimate / spec / acceptance / runner / benchmark / normal
-  // play (every such flow uses a UNIQUE game_id per round — D6/D44 §8). The
-  // ONLY trigger is cross-HOUR-bucket game_id REUSE, i.e. the already-
-  // documented `d1_cross_round_exploit`. No scalable design can be bit-exact
-  // here (irreducible; spec §6-defined).
+  // The round-entity gives this a clean positive definition ("a round = a
+  // distinct (user,currency,game_id), counted once at its first applied bet" —
+  // equivalently "a round counted once per (user,currency,bucket) it has an
+  // applied bet in"). It is exact for 100% of legitimate / spec / acceptance /
+  // runner / benchmark / normal play (every such flow uses a UNIQUE game_id
+  // per round). The ONLY trigger is cross-HOUR-bucket game_id REUSE, i.e. the
+  // already-documented `d1_cross_round_exploit`. No scalable design can be
+  // bit-exact here (irreducible).
   //
   // This test PINS the EXACT, deterministic divergence: rollup.rounds =
   // raw.rounds + (reuse_buckets − 1) for that game/user, and ALL OTHER metrics
@@ -848,9 +844,9 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
   })
 
   test('s24b_casino_cross_hour_game_id_reuse_documented_divergence_pinned', async () => {
-    // Casino side mirrors s24: rounds = COUNT(DISTINCT (user_id,game_id)); the
-    // same per-segment-sum non-additivity applies under cross-HOUR-bucket reuse
-    // (D46 hourly-bucket amendment — same residual class, finer bucket).
+    // Casino side mirrors the per-user case: rounds =
+    // COUNT(DISTINCT (user_id,game_id)); the same per-segment-sum
+    // non-additivity applies under cross-HOUR-bucket reuse.
     const u = uid()
     await setup(
       [acct(u)],
@@ -881,7 +877,7 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
   })
 
   test('s25_rolled_back_only_user_surfaces_with_zero_totals_equals_raw', async () => {
-    // Phase-e §9: a user whose only in-window activity is rolled_back appears
+    // A user whose only in-window activity is rolled_back appears
     // with rolled_back_*_total set and total_*=0 (status IN applied,rolled_back
     // is in the predicate, so the row is NOT omitted).
     const u = uid()
@@ -911,17 +907,17 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
   })
 
   // ───────────────────────────────────────────────────────────────────────────
-  // s26 — FOUND-AND-FIXED worker bug (a reconciliation-caught rollup≠raw
+  // FOUND-AND-FIXED worker bug (a reconciliation-caught rollup≠raw
   // divergence; distinct from — and NOT — the irreducible cross-HOUR-game_id-
-  // reuse residual of s24, which stays pinned).
+  // reuse residual, which stays pinned).
   //
-  // EXPECTED (D44 §16, "omit absent users"): a user/currency whose ONLY
-  // in-window activity is excluded-status rows (`rejected` /
-  // `noop_matched_pre_rollback` / `pre_rollback_pending`) is OMITTED ENTIRELY
-  // by the raw query — its WHERE `status IN ('applied','rolled_back') AND
-  // action_type IN ('bet','win')` filters every row out ⇒ no GROUP, no row.
+  // EXPECTED ("omit absent users"): a user/currency whose ONLY in-window
+  // activity is excluded-status rows (`rejected` / `noop_matched_pre_rollback`
+  // / `pre_rollback_pending`) is OMITTED ENTIRELY by the raw query — its WHERE
+  // `status IN ('applied','rolled_back') AND action_type IN ('bet','win')`
+  // filters every row out ⇒ no GROUP, no row.
   //
-  // THE BUG (now fixed): the D46 worker's `stageAffectedKeys` stages a
+  // THE BUG (now fixed): the worker's `stageAffectedKeys` stages a
   // (user,currency,bucket) key for ANY actions row in the window — INCLUDING
   // excluded-status-only buckets — and `recomputeStaged` then wrote an
   // ALL-ZERO `rtp_user_bucket` / `rtp_casino_bucket` row for such a bucket. The
@@ -929,8 +925,8 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
   // HAVING, so that phantom zeroed row surfaced as a spurious
   // `(user_id,currency)` / `(currency)` group — wire-visible on
   // /reports/rtp/users and /reports/rtp/casino, absent from the raw/original
-  // path. This contradicted D46 §1 ("overlay makes every read exact") and was
-  // NOT the D46 §2 irreducible residual (it affected ROW PRESENCE, not just
+  // path. This contradicted the overlay-exactness invariant and was NOT the
+  // irreducible cross-hour-reuse residual (it affected ROW PRESENCE, not just
   // `rounds`, and had zero legitimate-traffic excuse).
   //
   // THE FIX: `recomputeStaged` now adds a HAVING gate to BOTH the user and
@@ -943,7 +939,7 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
   // expressions are unchanged; only the GROUP's existence is gated. An
   // excluded-status-only / rollback-only bucket now produces NO rollup row, so
   // the overlay can no longer synthesize a phantom group. (HAVING is
-  // bucket-agnostic — unchanged by the hourly amendment.)
+  // bucket-agnostic.)
   //
   // This test now PINS the CORRECTED invariant: overlay == raw == [] (the
   // excluded-status-only user/currency is omitted by BOTH paths). A regression
@@ -980,9 +976,9 @@ describe('rtp_rollup_reconciliation_rounds_and_surfacing', () => {
     await setBackfilled(true)
 
     // CORRECTED INVARIANT (worker HAVING gate fix): the excluded-status-only
-    // user/currency is omitted by BOTH paths. RAW omits it per D44 §16
-    // (`status IN ('applied','rolled_back') AND action_type IN ('bet','win')`
-    // filters every row out ⇒ no GROUP). The OVERLAY now agrees: the worker's
+    // user/currency is omitted by BOTH paths. RAW omits it because
+    // `status IN ('applied','rolled_back') AND action_type IN ('bet','win')`
+    // filters every row out ⇒ no GROUP. The OVERLAY now agrees: the worker's
     // recompute HAVING gate writes NO rollup row for an excluded-status-only
     // day, so the overlay has no interior row to synthesize a phantom group
     // from. overlay == raw == [] (user + casino).
@@ -1272,7 +1268,7 @@ describe('rtp_rollup_reconciliation_pagination_and_filters', () => {
   })
 
   test('s_user_ids_path_bypasses_overlay_identical_pre_post_backfill', async () => {
-    // The user_ids path is the indexed seek (D46 §3) — UNCHANGED, identical
+    // The user_ids path is the indexed seek — UNCHANGED, identical
     // whether backfilled is true or false (it never goes through the overlay).
     const u1 = uid()
     const u2 = uid()
@@ -1295,16 +1291,16 @@ describe('rtp_rollup_reconciliation_pagination_and_filters', () => {
 })
 
 // ──────────────────────────── property test ─────────────────────────────────
-// SHIPPED. Bounded, FIXED fast-check seed + small numRuns ⇒ fully
-// deterministic & fast (no flakiness). Generates a random set of actions (a
-// few users/currencies, random applied/rolled_back bet/win across a few days
-// at random UTC hours, random rollback targets) + a random [from,to) window +
-// random cutoff position; asserts overlay==raw. The cross-HOUR-bucket
-// game_id-reuse residual (s24) is excluded BY CONSTRUCTION: every action's
-// game_id is GLOBALLY UNIQUE (a per-row sequential `g-${n}` id), so it is
-// never reused in ANY other (user,currency,hour-bucket); therefore
-// Σ(per-segment COUNT(DISTINCT game_id)) == raw whole-window COUNT(DISTINCT
-// game_id) exactly and the property holds with no residual.
+// Bounded, FIXED fast-check seed + small numRuns ⇒ fully deterministic & fast
+// (no flakiness). Generates a random set of actions (a few users/currencies,
+// random applied/rolled_back bet/win across a few days at random UTC hours,
+// random rollback targets) + a random [from,to) window + random cutoff
+// position; asserts overlay==raw. The cross-HOUR-bucket game_id-reuse residual
+// is excluded BY CONSTRUCTION: every action's game_id is GLOBALLY UNIQUE (a
+// per-row sequential `g-${n}` id), so it is never reused in ANY other
+// (user,currency,hour-bucket); therefore Σ(per-segment COUNT(DISTINCT
+// game_id)) == raw whole-window COUNT(DISTINCT game_id) exactly and the
+// property holds with no residual.
 describe('rtp_rollup_reconciliation_property', () => {
   test('overlay_equals_raw_for_random_bounded_action_sets', async () => {
     const PUSER = `${PFX}-prop`
@@ -1367,8 +1363,8 @@ describe('rtp_rollup_reconciliation_property', () => {
               balance: 1_000_000n,
             })
             // UNIQUE game_id per ROW ⇒ no cross-day reuse ⇒ Σ per-segment
-            // distinct == whole-window distinct (the s24 residual excluded by
-            // construction).
+            // distinct == whole-window distinct (the cross-hour-reuse residual
+            // excluded by construction).
             rows.push({
               userId,
               currency: a.currency,

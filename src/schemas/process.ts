@@ -37,9 +37,9 @@ export const WinActionSchema = Type.Object(
 )
 export type WinActionInput = Static<typeof WinActionSchema>
 
-// b5-redux: rollback wire shape is 3 fields ONLY (D31 REVISED / D38). No
-// amount (server derives the delta from the target), no game_id, no finished
-// (envelope-level only). additionalProperties:false makes any extra field 400.
+// Rollback wire shape is 3 fields ONLY. No amount (server derives the delta
+// from the target), no game_id, no finished (envelope-level only).
+// additionalProperties:false makes any extra field 400.
 export const RollbackActionSchema = Type.Object(
   {
     action: Type.Literal('rollback'),
@@ -50,19 +50,18 @@ export const RollbackActionSchema = Type.Object(
 )
 export type RollbackActionInput = Static<typeof RollbackActionSchema>
 
-// b5-redux: 3-way disjoint union (D32 — proven anyOf mechanism, unchanged Ajv
-// config removeAdditional:false/coerceTypes:false/allErrors:false). Branches are
+// 3-way disjoint union (anyOf mechanism, Ajv config
+// removeAdditional:false/coerceTypes:false/allErrors:false). Branches are
 // disjoint by the `action` literal; each is additionalProperties:false so an
 // unknown action type OR any extra/foreign field matches no branch → 400. No
 // Ajv discriminator/oneOf needed.
 export const ActionSchema = Type.Union([BetActionSchema, WinActionSchema, RollbackActionSchema])
 export type ActionInput = Static<typeof ActionSchema>
 
-// Two disjoint envelope arms (proven Union pattern, D32/D38):
+// Two disjoint envelope arms (Union pattern):
 //
 //  - ProcessEnvelope: actions present (≥1) ⇒ game/game_id REQUIRED, finished
-//    OPTIONAL (D39: spec scenarios D/F/G-req1/H omit it; b3-redux wrongly
-//    required it — see D38 Open #2 revision).
+//    OPTIONAL (spec scenarios D/F/G-req1/H omit it).
 //  - BalanceLookupEnvelope: NO actions ⇒ only user_id+currency required;
 //    game/game_id/finished tolerated-and-ignored (README §3 example).
 //
@@ -78,10 +77,10 @@ const ProcessEnvelope = Type.Object(
     game: Game,
     game_id: GameId,
     finished: Type.Optional(Type.Boolean()),
-    // D42 (audit-3 FIX 10): upper-bound the batch. minItems:1 keeps an empty
-    // array a client error (not a balance lookup); maxItems:100 caps a single
-    // atomic transaction's size (a generous casino-round burst; ~60KB ≤ the
-    // 65536 default body limit). Over-cap → standard Ajv 400.
+    // Upper-bound the batch. minItems:1 keeps an empty array a client error
+    // (not a balance lookup); maxItems:100 caps a single atomic transaction's
+    // size (a generous casino-round burst; ~60KB ≤ the 65536 default body
+    // limit). Over-cap → standard Ajv 400.
     actions: Type.Array(ActionSchema, { minItems: 1, maxItems: 100 }),
   },
   { additionalProperties: false },

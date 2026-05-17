@@ -1,8 +1,7 @@
-// audit-1 FIX 1 (CRITICAL): uppercase/mixed-case UUID action_id /
-// original_action_id must be normalized to lowercase at the route boundary
-// (PG canonicalizes the uuid type to lowercase; un-normalized client casing →
-// in-memory classifier-map miss → HTTP 500, and silent rollback
-// mis-resolution as pre_rollback_pending).
+// Uppercase/mixed-case UUID action_id / original_action_id must be normalized
+// to lowercase at the route boundary (PG canonicalizes the uuid type to
+// lowercase; un-normalized client casing → in-memory classifier-map miss →
+// HTTP 500, and silent rollback mis-resolution as pre_rollback_pending).
 import { eq } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'

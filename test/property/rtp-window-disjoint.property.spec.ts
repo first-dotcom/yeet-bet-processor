@@ -1,4 +1,4 @@
-// phase d 3/3 (D18) — property: the RTP read-overlay slice tiling is a
+// Property: the RTP read-overlay slice tiling is a
 // load-bearing correctness invariant (a gap = dropped rows; an overlap =
 // double-count). `sliceRtpWindow` claims the three RAW ranges (startEdge,
 // endEdge, recency) + the interior bucket-range, taken as half-open instant

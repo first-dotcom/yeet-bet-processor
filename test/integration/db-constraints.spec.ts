@@ -1,7 +1,6 @@
-// audit-1 FIX 4 (MEDIUM): the actions.amount ledger-integrity CHECK
-// (chk_amount_non_negative) rejects negative amounts at the DB layer — the
-// last line of defense for RTP/ledger correctness if any non-route writer
-// ever attempts a negative amount.
+// The actions.amount ledger-integrity CHECK (chk_amount_non_negative) rejects
+// negative amounts at the DB layer — the last line of defense for RTP/ledger
+// correctness if any non-route writer ever attempts a negative amount.
 import { sql } from 'drizzle-orm'
 import { beforeEach, describe, expect, test } from 'vitest'
 import { makeDb } from '../../src/db/client.js'

@@ -39,19 +39,19 @@ function rowToActionRecord(r: typeof actions.$inferSelect): ActionRecord {
   }
 }
 
-// Q4 classifier: fetch every stored row for the incoming action_ids in one
-// indexed SELECT (actions.action_id is the PK).
+// Fetch every stored row for the incoming action_ids in one indexed SELECT
+// (actions.action_id is the PK).
 export async function findActionsByIds(db: Db, actionIds: string[]): Promise<ActionRecord[]> {
   if (actionIds.length === 0) return []
   const rows = await db.select().from(actions).where(inArray(actions.actionId, actionIds))
   return rows.map(rowToActionRecord)
 }
 
-// b5-redux (Q3 OPEN-1 / Q4 OPEN-4): pre_rollback_pending rows whose
-// originalActionId ∈ actionIds, SCOPE-MATCHED to (userId, currency). Serves
-// BOTH the bet/win noop check (originalActionId == bet/win action_id) AND the
-// rollback D30-item-3 check (originalActionId == rollback original_action_id).
-// One indexed SELECT (actions_original_action_id_idx).
+// pre_rollback_pending rows whose originalActionId ∈ actionIds, SCOPE-MATCHED
+// to (userId, currency). Serves BOTH the bet/win noop check (originalActionId
+// == bet/win action_id) AND the rollback pre-rollback-already-pending check
+// (originalActionId == rollback original_action_id). One indexed SELECT
+// (actions_original_action_id_idx).
 export async function findPendingPreRollbacksForActionIds(
   db: Db,
   actionIds: string[],
@@ -73,11 +73,11 @@ export async function findPendingPreRollbacksForActionIds(
   return rows.map(rowToActionRecord)
 }
 
-// b5-redux (D29): the ONLY state transition rollback-apply performs. The
-// `status='applied'` guard makes the transition idempotent and single-
-// direction (a row can only go applied→rolled_back, once). Empty-input
-// early-return; the SERVICE also guards the call site (BUG-8 — a vi.fn() mock
-// does not replicate this early-return, so unit tests assert "not called").
+// The ONLY state transition rollback-apply performs. The `status='applied'`
+// guard makes the transition idempotent and single-direction (a row can only
+// go applied→rolled_back, once). Empty-input early-return; the SERVICE also
+// guards the call site (a vi.fn() mock does not replicate this early-return,
+// so unit tests assert "not called").
 export async function markRolledBack(db: Db, actionIds: string[]): Promise<void> {
   if (actionIds.length === 0) return
   await db
@@ -106,11 +106,11 @@ export async function insertActions(db: Db, rows: ActionInsert[]): Promise<Actio
   return inserted.map(rowToActionRecord)
 }
 
-// ───────────────────────── RTP reporting (phase e — D44) ─────────────────────
+// ───────────────────────────── RTP reporting ────────────────────────────────
 //
-// Per D44 sub-decision 14 these live in the actions table repository (the RTP
-// aggregate reads `actions`), NOT a new rtp.repository.ts — one-file-per-table
-// per the authoritative CLAUDE.md layout.
+// These live in the actions table repository (the RTP aggregate reads
+// `actions`), NOT a new rtp.repository.ts — one-file-per-table per the
+// CLAUDE.md layout.
 
 export interface RtpUserRow {
   user_id: string
@@ -118,7 +118,7 @@ export interface RtpUserRow {
   rounds: bigint
   total_bet: bigint
   total_win: bigint
-  // null ONLY when the denominator (Σ applied bets) is 0 (D44 sub-decision 6).
+  // null ONLY when the denominator (Σ applied bets) is 0.
   rtp: number | null
   rolled_back_bet_total: bigint
   rolled_back_win_total: bigint
@@ -144,7 +144,7 @@ export interface FindRtpCasinoArgs {
 // PG returns SUM(bigint) and COUNT() as `numeric`/`bigint` → the pg driver
 // hands them back as strings (or null when no rows match a FILTER). COALESCE
 // in SQL already collapses NULL→0 for the sum columns; this maps the string
-// form to bigint at the repo boundary (D44 sub-decision 7 — mandatory cast).
+// form to bigint at the repo boundary (mandatory cast).
 function toBigInt(v: unknown): bigint {
   if (v === null || v === undefined) return 0n
   return BigInt(v as string | number | bigint)
@@ -154,15 +154,15 @@ function toBigInt(v: unknown): bigint {
 //
 // The 6 stored RTP metric columns (total_bet, total_win, rounds,
 // rolled_back_bet_total, rolled_back_win_total) are emitted IDENTICALLY by the
-// raw RTP endpoint queries (findRtpByUser/findRtpCasino), the D46 scheduled
-// rollup worker's recompute SELECT, and the worker's test oracle. The rollup
-// exists ONLY to equal the raw aggregate, so this list MUST be single-sourced —
-// a divergence is a correctness bug, not a future-test concern. These two
-// fragments are the ONE definition; every consumer imports them.
+// raw RTP endpoint queries (findRtpByUser/findRtpCasino), the scheduled rollup
+// worker's recompute SELECT, and the worker's test oracle. The rollup exists
+// ONLY to equal the raw aggregate, so this list MUST be single-sourced — a
+// divergence is a correctness bug. These two fragments are the ONE definition;
+// every consumer imports them.
 //
 // USER vs CASINO differ ONLY in the `rounds` DISTINCT key:
 //   user   → COUNT(DISTINCT game_id)
-//   casino → COUNT(DISTINCT (user_id, game_id))   (reuse-safe across users; D44 §8)
+//   casino → COUNT(DISTINCT (user_id, game_id))   (reuse-safe across users)
 //
 // NOT included here: the RTP-only `rtp` float8 ROUND/NULLIF expression — it is
 // derived, not a stored rollup metric, and stays inline in the raw queries.
@@ -203,16 +203,15 @@ function rowToRtpUserRow(r: Record<string, unknown>): RtpUserRow {
   }
 }
 
-// ── D46 RTP scheduled-rollup READ overlay ────────────────────────────────────
+// ── RTP scheduled-rollup READ overlay ────────────────────────────────────────
 //
-// The D46 worker rolls every settled `actions` row (created_at <= cutoff) into
-// per-(user,currency,UTC-hour-bucket) rows in rtp_*_bucket, recompute-
+// The rollup worker rolls every settled `actions` row (created_at <= cutoff)
+// into per-(user,currency,UTC-hour-bucket) rows in rtp_*_bucket, recompute-
 // overwriting each cell to EXACTLY the raw aggregate of that bucket's actions.
 // The slow full-window read paths (per-user *unfiltered* + casino) answer a
 // query by combining the cheap rollup interior + raw overlays for the ≤2
 // partial edge buckets + the post-cutoff recency tail (sliceRtpWindow — pure,
-// lib/). The
-// per-user *with-user_ids* path is the 1.4 ms indexed seek (D46 §3) and is
+// lib/). The per-user *with-user_ids* path is the fast indexed seek and is
 // LEFT UNCHANGED. A master switch on `backfilled` makes the overlay opt-in:
 // until the worker's initial backfill completes, every read falls back to the
 // original raw query (current behavior — preserves all existing tests, which
@@ -224,12 +223,12 @@ function rowToRtpUserRow(r: Record<string, unknown>): RtpUserRow {
 // the service would leak DB-shaped state (cutoff/backfilled) and per-slice SQL
 // assembly upward and fatten the thin service. The service is UNCHANGED.
 
-// Singleton refresh-state read — PURE READ on the RTP hot path (the exact path
-// D46 exists to make fast): no write. The id=1 row is seeded by the migration
-// (0003_rtp_rollup.sql), re-seeded by resetDbForTest, and defensively upserted
-// by the worker (rtp-refresh.service.ts readState — that worker-side upsert
-// stays). A read-path INSERT here would put a write on every unfiltered RTP
-// request for no benefit.
+// Singleton refresh-state read — PURE READ on the RTP hot path (the exact
+// path the rollup exists to make fast): no write. The id=1 row is seeded by
+// the migration (0003_rtp_rollup.sql), re-seeded by resetDbForTest, and
+// defensively upserted by the worker (rtp-refresh.service.ts readState — that
+// worker-side upsert stays). A read-path INSERT here would put a write on
+// every unfiltered RTP request for no benefit.
 export async function getRtpRefreshState(db: Db): Promise<{ cutoff: Date; backfilled: boolean }> {
   const r = (await db.execute(
     sql`SELECT cutoff, backfilled FROM rtp_refresh_state WHERE id = 1`,
@@ -270,14 +269,13 @@ function rawSliceSql(
   `
 }
 
-// Single-pass FILTERed aggregate (D44 sub-decision 7/13). The rtp NUMERATOR is
-// COALESCE'd to 0 (NOT raw SUM): a user with applied bets but zero applied
-// wins must yield rtp = 0.0, while NULLIF on the DENOMINATOR yields the spec's
-// null ONLY when there are no applied bets. (The D44 §7 snippet omitted the
-// numerator COALESCE; without it "bets, no wins" would wrongly return null —
-// adjustment recorded in the sub-commit-1 retro.)
+// Single-pass FILTERed aggregate. The rtp NUMERATOR is COALESCE'd to 0 (NOT
+// raw SUM): a user with applied bets but zero applied wins must yield
+// rtp = 0.0, while NULLIF on the DENOMINATOR yields the spec's null ONLY when
+// there are no applied bets. (Without the numerator COALESCE, "bets, no wins"
+// would wrongly return null.)
 //
-// Used for: (a) the user_ids indexed path (UNCHANGED — D46 §3), and (b) the
+// Used for: (a) the user_ids indexed path (UNCHANGED), and (b) the
 // backfilled=false raw fallback (master switch — preserves current behavior).
 function rawRtpByUserQuery(args: FindRtpByUserArgs): SQL {
   const conds = [
@@ -295,8 +293,8 @@ function rawRtpByUserQuery(args: FindRtpByUserArgs): SQL {
     conds.push(inArray(actions.userId, args.userIds))
   }
   if (args.cursor) {
-    // Keyset (D44 sub-decision 10): row-value comparison on the (user_id,
-    // currency) GROUP BY tuple — stable, duplicate/skip-safe.
+    // Keyset pagination: row-value comparison on the (user_id, currency)
+    // GROUP BY tuple — stable, duplicate/skip-safe.
     conds.push(sql`(user_id, currency) > (${args.cursor.userId}, ${args.cursor.currency})`)
   }
   return sql`
@@ -327,8 +325,8 @@ function rawRtpByUserQuery(args: FindRtpByUserArgs): SQL {
 // pagination (per-user keyset ORDER BY + LIMIT vs casino ORDER BY, no LIMIT).
 // This helper takes exactly those four axes and emits SQL byte-identical to the
 // two original hand-written bodies (proven by the byte-equal-to-raw-oracle
-// integration tests staying green). Per D44 §14 RTP SQL stays in THIS file —
-// no new rtp.repository.ts / rtp-overlay.ts module.
+// integration tests staying green). RTP SQL stays in THIS file — no new
+// rtp.repository.ts / rtp-overlay.ts module.
 //
 // `pushdownConds` is the ONE definition of the currency/keyset push-down per
 // call: it is fed BOTH to the interior rollup subquery AND every raw slice. The
@@ -347,7 +345,7 @@ function buildRtpOverlayQuery(spec: {
   const i = spec.slices.interior
   if (i) {
     // Interior reads the rollup keyed by `bucket` (UTC hour-start timestamptz).
-    // The A3 slice helper returns `interior.start`/`.end` as exact UTC
+    // The slice helper returns `interior.start`/`.end` as exact UTC
     // bucket-aligned Date instants that are byte-identical to the worker's
     // `bucket` writes (the reconciliation gate — see rtp-window.ts /
     // rtp-refresh.service.ts hourBucket). Bind them as `timestamptz` the SAME
@@ -377,7 +375,7 @@ function buildRtpOverlayQuery(spec: {
   // every contributing row is already filtered to `(user_id,currency) >
   // cursor`. GROUP BY preserves the exact tuple, so no redundant outer
   // predicate is needed (and a post-GROUP-BY WHERE would be invalid SQL). The
-  // outer ORDER BY (+ LIMIT) provides the keyset-stable page (D44 §10).
+  // outer ORDER BY (+ LIMIT) provides the keyset-stable page.
   return sql`
     SELECT
       ${spec.groupBySql},
@@ -394,8 +392,8 @@ function buildRtpOverlayQuery(spec: {
 }
 
 export async function findRtpByUser(db: Db, args: FindRtpByUserArgs): Promise<RtpUserRow[]> {
-  // Branch 1: user_ids filter present → the 1.4 ms indexed seek path. UNCHANGED
-  // (D46 §3) — never touch this query.
+  // Branch 1: user_ids filter present → the fast indexed seek path. UNCHANGED
+  // — never touch this query.
   if (args.userIds && args.userIds.length > 0) {
     const result = (await db.execute(rawRtpByUserQuery(args))) as {
       rows: Record<string, unknown>[]
@@ -427,12 +425,13 @@ export async function findRtpByUser(db: Db, args: FindRtpByUserArgs): Promise<Rt
   // COUNT(DISTINCT game_id) across edges/recency = Σ(per-segment
   // COUNT(DISTINCT game_id)), which equals the raw whole-window
   // COUNT(DISTINCT game_id) EXCEPT when a game_id is reused across a
-  // bucket/segment boundary — the already-documented d1_cross_round_exploit
-  // residual (D46 §2). Intended; NOT made cross-segment bit-exact.
+  // bucket/segment boundary — the already-documented cross-round residual
+  // (test `d1_cross_round_exploit_documented_as_known_gap`). Intended; NOT
+  // made cross-segment bit-exact.
   const slices = sliceRtpWindow(args.fromDate, args.toDate, cutoff)
 
   // ONE definition of the currency/keyset push-down — consumed by the interior
-  // rollup subquery AND every raw slice (FIX #3: single-sourced predicates).
+  // rollup subquery AND every raw slice (single-sourced predicates).
   const pushdownConds: SQL[] = []
   if (args.currency !== undefined) pushdownConds.push(sql`currency = ${args.currency}`)
   if (args.cursor) {
@@ -455,8 +454,8 @@ export async function findRtpByUser(db: Db, args: FindRtpByUserArgs): Promise<Rt
 }
 
 // Casino-wide: GROUP BY currency only; rounds = COUNT(DISTINCT (user_id,
-// game_id)) — reuse-safe across users, equals Σ per-user rounds (D44
-// sub-decision 8). No user_ids / cursor / limit (one row per currency).
+// game_id)) — reuse-safe across users, equals Σ per-user rounds. No user_ids
+// / cursor / limit (one row per currency).
 function rawRtpCasinoQuery(args: FindRtpCasinoArgs): SQL {
   const conds = [
     sql`created_at >= ${args.fromDate}`,
@@ -500,13 +499,14 @@ export async function findRtpCasino(db: Db, args: FindRtpCasinoArgs): Promise<Rt
   // Overlay path (buildRtpOverlayQuery — shared with findRtpByUser). Casino
   // rounds = COUNT(DISTINCT (user_id,game_id)) per slice; SUM across slices = Σ
   // per-segment distinct, exact EXCEPT the documented cross-segment
-  // game_id-reuse residual (D46 §2 — d1_cross_round_exploit), same as the
-  // per-user note above. The rollup's rtp_casino_bucket.rounds is the worker's
+  // game_id-reuse residual (test
+  // `d1_cross_round_exploit_documented_as_known_gap`), same as the per-user
+  // note above. The rollup's rtp_casino_bucket.rounds is the worker's
   // COUNT(DISTINCT (user_id,game_id)) for that (currency,bucket).
   const slices = sliceRtpWindow(args.fromDate, args.toDate, cutoff)
 
   // ONE definition of the currency push-down — consumed by the interior rollup
-  // subquery AND every raw slice (FIX #3). No cursor/limit for casino.
+  // subquery AND every raw slice. No cursor/limit for casino.
   const pushdownConds: SQL[] = args.currency !== undefined ? [sql`currency = ${args.currency}`] : []
 
   const query = buildRtpOverlayQuery({

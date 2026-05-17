@@ -1,7 +1,7 @@
-// D46-3 (+ hourly-bucket amendment) — pure RTP-window slice helper (lib = pure,
-// no DB, importable anywhere incl. the repository per CLAUDE.md layer rules).
+// Pure RTP-window slice helper (lib = pure, no DB, importable anywhere incl.
+// the repository per CLAUDE.md layer rules).
 //
-// The D46 scheduled worker rolls every settled `actions` row (created_at <=
+// The scheduled rollup worker rolls every settled `actions` row (created_at <=
 // cutoff) into per-(user,currency,UTC-BUCKET) rows in rtp_*_bucket. The slow
 // full-window RTP read paths answer a query EXACTLY by combining cheap rollup
 // rows with raw `actions` overlays. This function computes the disjoint tiling
@@ -19,8 +19,8 @@
 //
 // BUCKET GRANULARITY = `RTP_BUCKET_SECONDS` (default UTC HOUR). The bucket is a
 // fixed-width epoch-aligned slot; it is NOT hard-coded to "hour" anywhere in
-// the logic — sub-hourly is the documented D46-amendment fallback F, so every
-// boundary is derived from the constant. See the worker-alignment contract on
+// the logic — sub-hourly is a documented fallback, so every boundary is
+// derived from the constant. See the worker-alignment contract on
 // `RTP_BUCKET_SECONDS` below.
 //
 // INVARIANT (load-bearing — a divergence is a silent RTP correctness bug):
@@ -41,7 +41,7 @@
 // (inputs are not mutated).
 
 // Worker-alignment contract — SINGLE SOURCE of the rollup bucket width.
-// A4's read overlay imports this; the D46 worker (rtp-refresh.service.ts
+// The read overlay imports this; the rollup worker (rtp-refresh.service.ts
 // `hourBucket`) and schema.ts (`rtp_user_bucket`/`rtp_casino_bucket`) pin the
 // matching SQL definition. It MUST equal the worker's `date_trunc` unit — the
 // UTC hour. Reasoning the two are byte-identical: the Unix epoch
@@ -49,7 +49,7 @@
 // so every hour is exactly 3600 s aligned to that epoch. Therefore flooring an
 // instant to a multiple of 3600 s measured from the epoch yields exactly the
 // same instant as PG `date_trunc('hour', ts AT TIME ZONE 'UTC') AT TIME ZONE
-// 'UTC'`. (Sub-hourly fallback F: any divisor of 3600 stays epoch-aligned and
+// 'UTC'`. (Sub-hourly fallback: any divisor of 3600 stays epoch-aligned and
 // equivalently expressible as a `date_trunc`/`time-bucket` unit — the contract
 // generalizes; it is the worker's job to mirror the chosen value.)
 export const RTP_BUCKET_SECONDS = 3600

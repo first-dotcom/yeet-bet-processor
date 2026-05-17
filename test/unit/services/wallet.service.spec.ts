@@ -289,7 +289,7 @@ describe('wallet_service_win', () => {
       balance: 50n,
     })
     // Σ NEW bets = 100 > 50 → reject; the win's 1000 credit does NOT raise the
-    // gate (D21 amended — wins never extend wager capacity).
+    // gate (wins never extend wager capacity).
     const res = await processActions(fakeDb, {
       envelope: env,
       actions: [bet('b1', 100n), win('w1', 1000n)],
@@ -378,7 +378,7 @@ describe('wallet_service_rollback', () => {
     const inserted = vi.mocked(actionsRepo.insertActions).mock.calls[0]?.[1]
     expect(inserted?.[0]?.status).toBe('applied')
     expect(inserted?.[0]?.actionType).toBe('rollback')
-    expect(inserted?.[0]?.amount).toBe(100n) // target's amount (Q6)
+    expect(inserted?.[0]?.amount).toBe(100n) // target's amount
     expect(inserted?.[0]?.originalActionId).toBe('b1')
     expect(inserted?.[0]?.applyTx).toBe(true)
   })
@@ -444,7 +444,7 @@ describe('wallet_service_rollback', () => {
     expect(inserted?.[0]?.status).toBe('pre_rollback_pending')
     expect(inserted?.[0]?.amount).toBeNull()
     expect(inserted?.[0]?.originalActionId).toBe('ghost')
-    expect(inserted?.[0]?.applyTx).toBe(true) // Q1 — fresh tx_id
+    expect(inserted?.[0]?.applyTx).toBe(true) // fresh tx_id
     expect(accountsRepo.updateBalance).not.toHaveBeenCalled()
   })
 
@@ -467,7 +467,7 @@ describe('wallet_service_rollback', () => {
     expect(inserted?.[0]?.status).toBe('noop_matched_pre_rollback')
     expect(inserted?.[0]?.amount).toBe(100n) // real amount
     expect(inserted?.[0]?.originalActionId).toBeNull()
-    expect(inserted?.[0]?.applyTx).toBe(true) // Q1
+    expect(inserted?.[0]?.applyTx).toBe(true)
   })
 
   test('in_batch_bet_then_rollback_of_sibling_net_zero', async () => {
@@ -580,7 +580,7 @@ describe('wallet_service_rollback', () => {
     const inserted = vi.mocked(actionsRepo.insertActions).mock.calls[0]?.[1]
     const b1 = inserted?.find((r) => r.actionId === 'b1')
     const b2 = inserted?.find((r) => r.actionId === 'b2')
-    expect(b1?.status).toBe('noop_matched_pre_rollback') // D30.5 — NOT flattened
+    expect(b1?.status).toBe('noop_matched_pre_rollback') // NOT flattened
     expect(b1?.applyTx).toBe(true)
     expect(b2?.status).toBe('rejected')
     expect(b2?.errorCode).toBe(100)

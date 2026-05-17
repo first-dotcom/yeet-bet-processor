@@ -1,26 +1,24 @@
 import { sql } from 'drizzle-orm'
-// FIX I1 — the 6 RTP metric columns are single-sourced in actions.repository.ts
+// The 6 RTP metric columns are single-sourced in actions.repository.ts
 // (the rollup exists ONLY to equal the raw RTP aggregate, so the FILTER list is
 // compile-shared, not duplicated). The worker is a service and MAY import from
-// db/*.repository.ts (CLAUDE.md layer rules). The fragments use bare column
+// db/*.repository.ts per the layer rules. The fragments use bare column
 // refs; the recompute below leaves `actions` UNALIASED so they resolve
 // unambiguously (only the staged-key table is aliased).
 import { RTP_METRIC_COLS_CASINO, RTP_METRIC_COLS_USER } from '../db/actions.repository.js'
 import type { Db } from '../db/client.js'
 
 // ───────────────────────────────────────────────────────────────────────────
-// D46 (+ hourly-bucket amendment) — RTP scheduled-rollup worker
-// (single-writer).
+// RTP scheduled-rollup worker (single-writer).
 //
 // Maintains `rtp_user_bucket` + `rtp_casino_bucket` so the slow full-window
-// RTP aggregates become O(buckets). NOTHING reads these tables yet (read-path
-// rewrite is a later D46 task); the worker must be independently correct.
+// RTP aggregates become O(buckets). The read path can fall back to the raw
+// aggregate, so the worker must be independently correct.
 //
 // MODEL — recompute-per-affected-(user,currency,bucket), idempotent UPSERT that
-// OVERWRITES (not adds). Rationale (controller-locked, overrides the plan's
-// "additive totals" wording; recorded as a deviation in the D46 amendment):
-//  - `rounds` = COUNT(DISTINCT game_id) is mathematically non-additive
-//    (D46 §2) → recompute is mandatory for it anyway.
+// OVERWRITES (not adds). Rationale:
+//  - `rounds` = COUNT(DISTINCT game_id) is mathematically non-additive →
+//    recompute is mandatory for it anyway.
 //  - Extending recompute to the cheap SUMs too is idempotent: worker re-runs,
 //    overlapping windows, crash recovery and cross-bucket-rollback corrections
 //    never corrupt totals (the row is fully replaced from ground truth).
@@ -32,31 +30,30 @@ import type { Db } from '../db/client.js'
 // documented escalation — do NOT preemptively build a refcount optimization.
 //
 // UTC bucketing is EXPLICIT (never rely on the session TimeZone) and the
-// granularity is the UTC HOUR-START instant (D46 hourly-bucket amendment):
+// granularity is the UTC HOUR-START instant:
 //   bucket = date_trunc('hour', created_at AT TIME ZONE 'UTC')
 //              AT TIME ZONE 'UTC'                       [a timestamptz]
 // `markRolledBack` only flips status, never created_at, so a rolled-back
-// bet/win still buckets on its ORIGINAL hour (D44 §9) — that is why a
-// cross-bucket rollback must re-touch the (already rolled-up) target bucket.
+// bet/win still buckets on its ORIGINAL hour — that is why a cross-bucket
+// rollback must re-touch the (already rolled-up) target bucket.
 //
 // CRITICAL CONSISTENCY CONTRACT (reconciliation gate — no DB constraint
 // catches a misaligned write): this UTC-hour-start expression MUST be
-// byte-consistent with what A3's slice helper emits and A4's overlay
-// compares. It is single-sourced as HOUR_BUCKET below and reused at all four
+// byte-consistent with what the read-path slice helper emits and the overlay
+// compares. It is single-sourced as hourBucket below and reused at all four
 // bucket-deriving sites so the four cannot drift (mirrors the
 // RTP_METRIC_COLS_* single-source discipline). See schema.ts → the pinned
-// "CRITICAL CONSISTENCY CONTRACT" comment and decisions.md D46 amendment.
+// "CRITICAL CONSISTENCY CONTRACT" comment.
 //
-// Service layer: pure-ish, takes `db: Db` + opts, NO Fastify import
-// (patterns.md → "Services"). All SQL is set-based (no JS row loop, no N+1
-// target lookup). Money via SQL SUM (patterns.md → "Money handling").
+// Service layer: pure-ish, takes `db: Db` + opts, NO Fastify import. All SQL
+// is set-based (no JS row loop, no N+1 target lookup). Money via SQL SUM.
 // ───────────────────────────────────────────────────────────────────────────
 
 // Single-sourced UTC-hour-start bucket expression. Reused verbatim at all four
 // bucket-deriving sites (stage source (a), stage source (b), the user
 // recompute, the casino recompute) so they cannot drift — the reconciliation
-// gate (schema.ts contract / D46 amendment) requires this to be byte-identical
-// to A3's slice-helper bound emission and A4's overlay comparison. The inner
+// gate (schema.ts contract) requires this to be byte-identical to the
+// read-path slice-helper bound emission and the overlay comparison. The inner
 // `AT TIME ZONE 'UTC'` converts the tstz column to the naive UTC wall clock,
 // `date_trunc('hour', …)` floors to the hour, and the outer `AT TIME ZONE
 // 'UTC'` converts the naive UTC instant back to a `timestamptz`. `col` is the
@@ -72,8 +69,8 @@ export const RTP_REFRESH_ADVISORY_LOCK_KEY = 0x52545031 // "RTP1"
 // Default safety margin (ms) subtracted (with statementTimeoutMs) from now()
 // to form the cutoff. Lags the cutoff behind real time so the uuid-PK
 // commit-visibility skew cannot leave a committed-but-then-visible row above
-// the cutoff (D46 §1). The boot-time `margin > 0` assertion lives in the later
-// server task; here we just accept it via opts.
+// the cutoff. The boot-time `margin > 0` assertion lives in server.ts;
+// here we just accept it via opts.
 export const DEFAULT_SAFETY_MARGIN_MS = 1000
 
 // Backfill chunk size, in DAYS of created_at advanced per committed chunk.
@@ -90,7 +87,7 @@ export const DEFAULT_SAFETY_MARGIN_MS = 1000
 // simply re-derives the same ground-truth value — overwrite, not add). A
 // single full-history `SELECT … ORDER BY` is forbidden. 7 days keeps each
 // window's row count well under any 5s aggregate even at billions of rows
-// once `actions` is monthly-partitioned (D46 §4).
+// once `actions` is monthly-partitioned.
 const BACKFILL_CHUNK_DAYS = 7
 
 export interface RefreshOptions {
@@ -138,7 +135,7 @@ async function rows(tx: Tx, q: ReturnType<typeof sql>): Promise<Record<string, u
   const r = (await tx.execute(q)) as { rows: Record<string, unknown>[] }
   return r.rows
 }
-// M4: null/undefined → 0, mirroring actions.repository.ts `toBigInt`'s guard
+// null/undefined → 0, mirroring actions.repository.ts `toBigInt`'s guard
 // (PG returns NULL for COUNT/SUM over an empty set; parity + defensiveness).
 // Real values keep current Number(...) coercion.
 function num(v: unknown): number {
@@ -147,20 +144,20 @@ function num(v: unknown): number {
 }
 
 // Stage the affected (user_id, currency, UTC-hour bucket) keys into a TEMP
-// TABLE for the created_at window. BOUND CONTRACT (M2): the window is
+// TABLE for the created_at window. BOUND CONTRACT: the window is
 // half-open `(lo, hi]` — lower bound EXCLUSIVE (`created_at > lo`), upper
 // bound INCLUSIVE (`created_at <= hi`). The incremental caller passes
 // (cutoff, newCutoff]; the backfill caller seeds lo = minTs−1ms so the very
 // first row (created_at > lo) is included.
-// Two sources, UNION'd (D46 §6 step 6):
+// Two sources, UNION'd:
 //  (a) every actions row born in the window — its own (user,cur,bucket);
 //  (b) every rollback row born in the window, joined to its TARGET — the
 //      target's (user,cur,bucket), because the target may live in an earlier
 //      already-rolled-up bucket that now needs its bet/win reclassified as
-//      rolled_back (the cross-bucket rollback case, D44 §9).
+//      rolled_back (the cross-bucket rollback case).
 // `bucket` is the UTC-hour-start instant (hourBucket — the reconciliation-gate
 // single source). Set-based; no per-row JS, no N+1 target lookup.
-// Self-idempotent within a tx: the leading DROP IF EXISTS (M1 — consolidates
+// Self-idempotent within a tx: the leading DROP IF EXISTS (consolidates
 // temp-table lifetime here so the multi-chunk backfill loop no longer needs an
 // external DROP) lets the chunked backfill re-CREATE per chunk; ON COMMIT DROP
 // scopes it to this tx.
@@ -202,8 +199,10 @@ async function stageAffectedKeys(tx: Tx, lo: Date, hi: Date): Promise<number> {
 // affected counts. The JOIN match-condition buckets `actions.created_at` with
 // the SAME hourBucket expression that staged the key (both sides hour-trunc
 // consistently — the reconciliation-gate single source). The HAVING is a
-// predicate on `actions` (status/action_type only — bucket-agnostic, the s26
-// phantom-row fix) and is left EXACTLY as-is.
+// predicate on `actions` (status/action_type only — bucket-agnostic). It
+// mirrors the raw query's row predicate so a (user,cur,bucket) tuple with
+// only excluded-status rows never materializes as an all-zero rollup row the
+// raw query would correctly omit.
 async function recomputeStaged(tx: Tx): Promise<{ userDays: number; casinoDays: number }> {
   // `actions` is left UNALIASED so the shared RTP_METRIC_COLS_* fragments
   // (bare column refs) resolve unambiguously; only the staged-key table is
@@ -279,7 +278,7 @@ const SKIPPED = (cutoff: Date, lastRefreshAt: Date): RefreshResult => ({
 })
 
 // Read the singleton state defensively — do NOT assume the migration seed row
-// exists (D46-1 review Minor #1): INSERT … ON CONFLICT DO NOTHING then SELECT.
+// exists: INSERT … ON CONFLICT DO NOTHING then SELECT.
 async function readState(tx: Tx): Promise<{ cutoff: Date; lastRefreshAt: Date | null }> {
   await tx.execute(sql`INSERT INTO rtp_refresh_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
   const r = await rows(tx, sql`SELECT cutoff, last_refresh_at FROM rtp_refresh_state WHERE id = 1`)
@@ -298,9 +297,6 @@ async function readState(tx: Tx): Promise<{ cutoff: Date; lastRefreshAt: Date | 
  * Refresh the RTP UTC-hour-bucket rollup. One Postgres transaction holds the
  * xact-scoped advisory lock + every read + write on a single connection (the
  * lock auto-releases at tx end — crash-safe single-writer guarantee).
- *
- * @see decisions.md D46 + hourly-bucket amendment (design), D44 §7/§8/§9
- *      (FILTER parity).
  */
 export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promise<RefreshResult> {
   const lockKey = opts.advisoryLockKey ?? RTP_REFRESH_ADVISORY_LOCK_KEY
@@ -315,10 +311,10 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
     const lockRows = await rows(tx, sql`SELECT pg_try_advisory_xact_lock(${lockKey}) AS locked`)
     if (lockRows[0]?.locked !== true) {
       const st = await readState(tx)
-      // M5: keep the SKIPPED `lastRefreshAt` on the DB clock for consistency
-      // with the non-skip paths (which use SQL now()) — fall back to DB now()
-      // rather than JS `new Date()` when state was never stamped. Informational
-      // only (the skip path writes nothing).
+      // Keep the SKIPPED `lastRefreshAt` on the DB clock for consistency with
+      // the non-skip paths (which use SQL now()) — fall back to DB now()
+      // rather than JS `new Date()` when state was never stamped.
+      // Informational only (the skip path writes nothing).
       let lastRefreshAt = st.lastRefreshAt
       if (lastRefreshAt === null) {
         const nr = await rows(tx, sql`SELECT now() AS now_ts`)
@@ -332,8 +328,8 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
 
     // 4. new_cutoff = now() − lagMs (computed in SQL so it is the DB clock,
     // consistent with created_at). This lag closes the uuid-PK
-    // commit-visibility skew (D46 §1).
-    // M5: ASSUMPTION — PG `now()` is transaction-START time, constant for the
+    // commit-visibility skew.
+    // ASSUMPTION — PG `now()` is transaction-START time, constant for the
     // whole tx. So `now_ts` read here is byte-identical to the value the later
     // `last_refresh_at = now()` UPDATE persists; the returned `lastRefreshAt`
     // therefore equals the stored row. Do NOT swap to `clock_timestamp()`
@@ -384,7 +380,7 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
         const newCutoffMs = newCutoff.getTime()
         const chunkMs = BACKFILL_CHUNK_DAYS * 86_400_000
         // Lower bound is EXCLUSIVE in stageAffectedKeys (created_at > lo); seed
-        // it strictly before the first row so that row is included. M3: the
+        // it strictly before the first row so that row is included. The
         // Date↔ms round-trip + the −1ms seed lose sub-ms precision, but that is
         // safe (NOT an off-by-one): chunk windows only gate which staged keys
         // get recomputed, and the recompute re-derives each (user,cur,bucket)
@@ -403,7 +399,7 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
             affectedUserBuckets += rec.userDays
             affectedCasinoBuckets += rec.casinoDays
           }
-          // M1: no external DROP — stageAffectedKeys' leading DROP IF EXISTS
+          // No external DROP — stageAffectedKeys' leading DROP IF EXISTS
           // re-CREATEs the temp table on the next chunk (self-idempotent).
           if (hiMs === newCutoffMs) break
           loMs = hiMs

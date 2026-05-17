@@ -4,13 +4,13 @@ export const ErrorCode = Object.freeze({
   INSUFFICIENT_FUNDS: 100,
   ACCOUNT_NOT_FOUND: 103,
   IDEMPOTENCY_CONFLICT: 200,
-  // b5-redux (D40): rollback-of-rollback and original-not-rollbackable.
+  // rollback-of-rollback and original-not-rollbackable.
   ROLLBACK_OF_ROLLBACK: 201,
   ORIGINAL_NOT_ROLLBACKABLE: 202,
-  // 203 MIXED_BATCH_TYPES is RETIRED (Q5 Option E permits mixed batches — D38).
+  // 203 MIXED_BATCH_TYPES is RETIRED (mixed-type batches are permitted).
   AMOUNT_SUM_OVERFLOW: 204,
   UNSUPPORTED_MEDIA_TYPE: 205,
-  // D44: RTP from/to invalid (from≥to, range > RTP_MAX_RANGE_DAYS, or an
+  // RTP from/to invalid (from≥to, range > RTP_MAX_RANGE_DAYS, or an
   // unparseable/impossible date). Single code for all time-value sub-cases.
   INVALID_TIME_RANGE: 206,
 } as const)
@@ -41,7 +41,7 @@ export class InsufficientFundsError extends DomainError {
   }
 }
 
-// D20: within-request duplicate action_id, rejected at the route layer.
+// Within-request duplicate action_id, rejected at the route layer.
 export class DuplicateActionIdError extends DomainError {
   constructor() {
     super(ErrorCode.IDEMPOTENCY_CONFLICT, 'Duplicate action_id in request')
@@ -49,7 +49,7 @@ export class DuplicateActionIdError extends DomainError {
   }
 }
 
-// Q4: cross-request payload mismatch on a replayed action_id, OR the
+// Cross-request payload mismatch on a replayed action_id, OR the
 // cross-account 23505/actions_pkey race. Both → HTTP 422 / code 200.
 export class IdempotencyConflictError extends DomainError {
   constructor() {
@@ -58,7 +58,7 @@ export class IdempotencyConflictError extends DomainError {
   }
 }
 
-// D39: covers BOTH the route-layer per-type sum guard AND the post-success
+// Covers BOTH the route-layer per-type sum guard AND the post-success
 // resulting-balance range guard (a balance outside [MIN_SAFE, MAX_SAFE] would
 // make the BigInt reply serializer throw an uncaught RangeError → 500).
 export class AmountSumOverflowError extends DomainError {
@@ -75,8 +75,7 @@ export class UnsupportedMediaTypeError extends DomainError {
   }
 }
 
-// b5-redux (D25/D40): the rollback target is itself a rollback row. Terminal —
-// "no undo the undo" (D29).
+// The rollback target is itself a rollback row. Terminal — "no undo the undo".
 export class RollbackOfRollbackError extends DomainError {
   constructor() {
     super(ErrorCode.ROLLBACK_OF_ROLLBACK, 'Cannot roll back a rollback action')
@@ -84,9 +83,9 @@ export class RollbackOfRollbackError extends DomainError {
   }
 }
 
-// b5-redux (D25/D26/D40): single GENERIC message for ALL 202 sub-cases
-// (rejected / rolled_back / pre_rollback_pending / noop_matched target +
-// cross-scope). No state-enumeration oracle across accounts.
+// Single GENERIC message for ALL 202 sub-cases (rejected / rolled_back /
+// pre_rollback_pending / noop_matched target + cross-scope). No
+// state-enumeration oracle across accounts.
 export class OriginalNotRollbackableError extends DomainError {
   constructor() {
     super(ErrorCode.ORIGINAL_NOT_ROLLBACKABLE, 'Original action is not in a rollback-able state')
@@ -94,11 +93,10 @@ export class OriginalNotRollbackableError extends DomainError {
   }
 }
 
-// D44 sub-decision 5/12: a single error class for ALL RTP time-value failures
-// (unparseable/impossible date, from≥to, range > RTP_MAX_RANGE_DAYS). Thrown
-// at the route layer (parity with DuplicateActionIdError /
-// AmountSumOverflowError). One generic message — no sub-case oracle
-// (D5/D35 discipline). httpStatusForCode maps 206 → HTTP 400.
+// A single error class for ALL RTP time-value failures (unparseable/impossible
+// date, from≥to, range > RTP_MAX_RANGE_DAYS). Thrown at the route layer
+// (parity with DuplicateActionIdError / AmountSumOverflowError). One generic
+// message — no sub-case oracle. httpStatusForCode maps 206 → HTTP 400.
 export class InvalidTimeRangeError extends DomainError {
   constructor() {
     super(ErrorCode.INVALID_TIME_RANGE, 'Invalid time range')
@@ -106,16 +104,14 @@ export class InvalidTimeRangeError extends DomainError {
   }
 }
 
-// D44 sub-decision 2 / DELIVERABLE 4: a malformed/tampered RTP pagination
-// cursor is a client INPUT error, not a time-range domain error. A plain
-// Error carrying statusCode:400 so the consolidated error handler's
-// non-DomainError, non-403, <500 branch handles it: post-BUG-9 (D47 §2)
-// that branch emits { code: 400, message: 'Invalid cursor' } (synthetic
+// A malformed/tampered RTP pagination cursor is a client INPUT error, not a
+// time-range domain error. A plain Error carrying statusCode:400 so the
+// consolidated error handler's non-DomainError, non-403, <500 branch handles
+// it: that branch emits { code: 400, message: 'Invalid cursor' } (synthetic
 // code = HTTP status — NOT the old Fastify-default {statusCode,error,
-// message}), uniform with the schema-validation / invalid-JSON 400 paths
-// (patterns.md "Structured-envelope discipline"). No new ErrorCode: an
-// invalid cursor is not semantically a time-range error, so reusing 206
-// would be a category error.
+// message}), uniform with the schema-validation / invalid-JSON 400 paths. No
+// new ErrorCode: an invalid cursor is not semantically a time-range error, so
+// reusing 206 would be a category error.
 export class InvalidCursorError extends Error {
   readonly statusCode = 400
   constructor() {

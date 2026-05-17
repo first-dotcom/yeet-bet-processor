@@ -5,7 +5,7 @@ const SCHEME = 'HMAC-SHA256'
 // lowercase, so an uppercase digest from a client is malformed. Unlike
 // action_id UUIDs (RFC 4122 §3 mandates we accept any case, normalized
 // downstream), no upstream standard requires HMAC digest case-insensitivity;
-// rejecting is fail-closed (audit-4 N2).
+// rejecting is fail-closed.
 const HEX_DIGEST = /^[0-9a-f]{64}$/
 
 export function computeHmacHex(secret: string, body: Buffer): string {

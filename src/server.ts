@@ -26,11 +26,10 @@ export interface BuildAppDbOptions {
   poolMaxLifetimeSeconds?: number
 }
 
-// D46-4: RTP scheduled-rollup worker wiring. DISABLED by default — the
-// 431-test suite + every integration test calls buildApp WITHOUT this option,
-// so `rtp_refresh_state.backfilled` stays false ⇒ the read path stays on the
-// raw fallback ⇒ identical behavior ⇒ the suite stays green. Only the
-// production entrypoint passes `{ enabled: true }`.
+// RTP scheduled-rollup worker wiring. DISABLED by default — every integration
+// test calls buildApp WITHOUT this option, so `rtp_refresh_state.backfilled`
+// stays false ⇒ the read path stays on the raw fallback ⇒ identical behavior.
+// Only the production entrypoint passes `{ enabled: true }`.
 export interface BuildAppRtpWorkerOptions {
   enabled?: boolean
   refreshIntervalMs?: number
@@ -42,11 +41,11 @@ export interface BuildAppOptions {
   db?: BuildAppDbOptions
   logger?: FastifyServerOptions['logger']
   bodyLimit?: number
-  // D44: RTP max (to-from) window in days. Optional + defaulted (90) here so
+  // RTP max (to-from) window in days. Optional + defaulted (90) here so
   // every existing buildApp caller/test stays unchanged; the entrypoint
   // threads the validated config value.
   rtpMaxRangeDays?: number
-  // D46-4: scheduled RTP-rollup worker. Default DISABLED (see above).
+  // Scheduled RTP-rollup worker. Default DISABLED (see above).
   rtpWorker?: BuildAppRtpWorkerOptions
 }
 
@@ -73,9 +72,9 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
         // All four are fail-loud: unknown fields, defaults, and type
         // coercion never silently mutate a request. `useDefaults:false`
         // keeps parity with `coerceTypes:false`/`removeAdditional:false`
-        // (audit-4 L3) — no schema declares a `default`, so this is inert
-        // today and guards against a future `default` masking a missing
-        // required field.
+        // — no schema declares a `default`, so this is inert today and
+        // guards against a future `default` masking a missing required
+        // field.
         removeAdditional: false,
         useDefaults: false,
         coerceTypes: false,
@@ -112,7 +111,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   await app.register(rtpUsersRoute, { rtpMaxRangeDays: opts.rtpMaxRangeDays ?? 90 })
   await app.register(rtpCasinoRoute, { rtpMaxRangeDays: opts.rtpMaxRangeDays ?? 90 })
 
-  // ── D46-4: RTP scheduled-rollup worker (default DISABLED) ────────────────
+  // ── RTP scheduled-rollup worker (default DISABLED) ───────────────────────
   if (opts.rtpWorker?.enabled === true) {
     if (opts.db === undefined) {
       // The worker needs fastify.db; refuse to enable it without a db (the
@@ -121,23 +120,23 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
       throw new Error('rtp worker enabled but no db configured')
     }
     const safetyMarginMs = opts.rtpWorker.safetyMarginMs ?? DEFAULT_SAFETY_MARGIN_MS
-    // USER DECISION (controller-confirmed, overrides the original plan's
-    // `margin >= statement_timeout` check — that check makes the documented
-    // default config un-bootable): the cutoff formula inside the worker
-    // already subtracts BOTH statementTimeoutMs and safetyMarginMs (lag ≈
-    // stmt+margin), which closes the uuid-PK commit-skew per D46 §1. The only
-    // boot invariant we assert here is a strictly-positive margin. Fail loud.
+    // The cutoff formula inside the worker already subtracts BOTH
+    // statementTimeoutMs and safetyMarginMs (lag ≈ stmt+margin), which closes
+    // the uuid-PK commit-skew. A `margin >= statement_timeout` check would
+    // make the documented default config un-bootable, so the only boot
+    // invariant asserted here is a strictly-positive margin. Fail loud.
     if (safetyMarginMs <= 0) {
       throw new Error('rtp worker safetyMarginMs must be > 0')
     }
     // Thread the pooled statement_timeout through so the worker's cutoff lag
     // matches makeDb's statement_timeout (same number both places). Undefined
     // ⇒ the worker's own 5000ms default, identical to makeDb's default — kept
-    // in sync deliberately. CONSEQUENCE (D46 §1): the pool's statement_timeout
+    // in sync deliberately. CONSEQUENCE: the pool's statement_timeout
     // and the worker's commit-skew safety lag are COUPLED — lowering the pool
     // statement_timeout also shortens the worker's cutoff lag (cutoff = now −
     // statement_timeout − safetyMargin), so a too-low statement_timeout can
-    // narrow the commit-visibility safety margin below what D46 §1 requires.
+    // narrow the commit-visibility safety margin below what the commit-skew
+    // protection requires.
     const statementTimeoutMs = opts.db.poolStatementTimeoutMs
     const refreshIntervalMs = opts.rtpWorker.refreshIntervalMs ?? 60_000
     const tickOpts = {
@@ -206,17 +205,17 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
           // chunks internally and SETS backfilled=true on success). Already
           // backfilled ⇒ skip the costly backfill; the interval handles
           // incremental refresh from here on.
-          // follow-up (D46-7): isBackfilled() belongs on rtp-refresh.service —
-          // this raw SELECT duplicates state knowledge the frozen worker owns;
-          // hoist it once the service is unfrozen (Issue #3, intentionally
-          // deferred this task — the worker service is frozen).
+          // Follow-up: an isBackfilled() helper belongs on
+          // rtp-refresh.service — this raw SELECT duplicates state knowledge
+          // the worker service owns; hoist it when the service is next
+          // touched.
           const stateRows = (await app.db.execute(
             sql`SELECT backfilled FROM rtp_refresh_state WHERE id = 1`,
           )) as { rows: { backfilled: boolean }[] }
           const alreadyBackfilled = stateRows.rows[0]?.backfilled === true
           if (!alreadyBackfilled) {
             await refreshRtpRollup(app.db, { ...tickOpts, backfill: true })
-            // D46-7: refresh planner stats right after the one-shot bulk
+            // Refresh planner stats right after the one-shot bulk
             // backfill. Autovacuum has not yet ANALYZEd the freshly bulk-
             // loaded rollup tables, so the planner would otherwise use
             // stale/empty stats for the overlay's interior scan (EXPLAIN-
@@ -282,7 +281,7 @@ function isEntrypoint(): boolean {
   }
 }
 
-// ── Shutdown + fatal-handler primitives (phase d 3/3, audit-4 N5) ──────────
+// ── Shutdown + fatal-handler primitives ────────────────────────────────────
 // Exported so they are unit-testable: the `if (isEntrypoint())` block below
 // never runs under vitest (isEntrypoint() is false), so the production wiring
 // itself can't be exercised — but these can, with injected close/exit/log.
@@ -369,7 +368,7 @@ if (isEntrypoint()) {
       logger: { level: config.LOG_LEVEL },
       bodyLimit: config.REQUEST_BODY_LIMIT_BYTES,
       rtpMaxRangeDays: config.RTP_MAX_RANGE_DAYS,
-      // D46-4: production runs the scheduled rollup worker. The boot backfill
+      // Production runs the scheduled rollup worker. The boot backfill
       // is awaited inside buildApp's onReady (fired by app.listen() below), so
       // the rollup is ready before serving; if it errors it logs + continues
       // (the read path falls back to raw while backfilled=false — degraded but
@@ -378,7 +377,7 @@ if (isEntrypoint()) {
       rtpWorker: { enabled: true, refreshIntervalMs: config.RTP_REFRESH_INTERVAL_MS },
     })
 
-    // audit N2: single-shot guard. A second signal/fatal arriving while a
+    // Single-shot guard. A second signal/fatal arriving while a
     // shutdown is already in flight must be a no-op — not a second
     // gracefulShutdown (which would arm a second timer, call app.close()
     // again, and race a second process.exit). onSignal flips `terminating`

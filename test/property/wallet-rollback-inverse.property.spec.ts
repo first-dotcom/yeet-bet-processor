@@ -1,4 +1,4 @@
-// phase d 3/3 (D18) — property: a rollback is the exact inverse of its bet.
+// Property: a rollback is the exact inverse of its bet.
 // For ANY bet amount, bet-then-rollback must leave the balance identical to
 // the start (the core money invariant of the wallet round-trip). Exercises
 // the full HTTP → HMAC → service → DB path, not a unit stub. Unique account

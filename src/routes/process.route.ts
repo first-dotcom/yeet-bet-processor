@@ -24,7 +24,7 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       // No `actions` key ⇒ balance lookup (envelope fields tolerated+ignored).
       // The schema's two disjoint arms guarantee: a request with `actions` but
       // missing game/game_id matches neither arm → 400 before here (finished is
-      // optional per D39).
+      // optional).
       if (!('actions' in body)) {
         const balance = await getBalance(fastify.db, body.user_id, body.currency)
         return { balance }
@@ -32,7 +32,7 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
 
       const { user_id, currency, game, game_id, finished, actions } = body
 
-      // D20: within-request duplicate action_id rejected at the route layer
+      // Within-request duplicate action_id rejected at the route layer
       // (HTTP 422 / code 200) — distinct from cross-request replay, which the
       // service treats idempotently.
       if (actions.length > 1) {
@@ -43,7 +43,7 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
         }
       }
 
-      // D34/D39: per-action amounts are ≤ MAX_SAFE_INTEGER (Ajv), but a per-type
+      // Per-action amounts are ≤ MAX_SAFE_INTEGER (Ajv), but a per-type
       // SUM can exceed it. Guard per-type before BigInt math reaches the service.
       let totalBet = 0n
       let totalWin = 0n
@@ -53,12 +53,12 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       }
       if (totalBet > MAX_SAFE || totalWin > MAX_SAFE) throw new AmountSumOverflowError()
 
-      // FIX 1 (audit-1, CRITICAL): the Uuid wire schema accepts uppercase hex
-      // (RFC 4122 §3 mandates receivers accept it), but Postgres canonicalizes
-      // the `uuid` type to lowercase. The service keys its in-memory classifier
-      // maps (byActionId / inBatchTargets / insertedMap / pending claims) by the
-      // raw client string, so un-normalized casing → lookup miss → HTTP 500 and
-      // silent rollback mis-resolution (uppercase original_action_id targeting a
+      // The Uuid wire schema accepts uppercase hex (RFC 4122 §3 mandates
+      // receivers accept it), but Postgres canonicalizes the `uuid` type to
+      // lowercase. The service keys its in-memory classifier maps (byActionId /
+      // inBatchTargets / insertedMap / pending claims) by the raw client
+      // string, so un-normalized casing → lookup miss → HTTP 500 and silent
+      // rollback mis-resolution (uppercase original_action_id targeting a
       // stored lowercase action recorded as pre_rollback_pending). Normalize
       // here, the single wire→internal chokepoint, so every downstream lookup,
       // comparison, and stored row uses the same canonical lowercase form.
@@ -92,14 +92,14 @@ export const processRoute: FastifyPluginAsync = async (fastify) => {
       if (result.kind === 'insufficient_funds') {
         throw new InsufficientFundsError(result.rejectedActions)
       }
-      // C4 row 4b/4c: every NEW row rejected with a rollback-domain code (or a
-      // cached all-rejected replay) → 422, no transactions.
+      // Every NEW row rejected with a rollback-domain code (or a cached
+      // all-rejected replay) → 422, no transactions.
       if (result.kind === 'rollback_rejected') {
         throw result.code === 201
           ? new RollbackOfRollbackError()
           : new OriginalNotRollbackableError()
       }
-      // D39: the service detects a resulting balance outside the safe-integer
+      // The service detects a resulting balance outside the safe-integer
       // range BEFORE it writes (a pre-write guard — a post-success route check
       // would persist an unrenderable balance and poison the account). It
       // signals via this kind; nothing was persisted. → deterministic 400/204.

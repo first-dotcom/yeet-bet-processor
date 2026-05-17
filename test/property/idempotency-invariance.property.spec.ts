@@ -1,8 +1,8 @@
-// phase d 3/3 (D18) — property: the Stripe-pattern idempotency core. For ANY
-// bet amount and ANY replay count, re-submitting the SAME signed request must
-// return the SAME tx_id and debit the balance EXACTLY ONCE (the cached result
-// is echoed verbatim — D8/D40 — never re-evaluated). Hard to enumerate by
-// example (amount × replay-count); a real defect here is a double-charge.
+// Property: the Stripe-pattern idempotency core. For ANY bet amount and ANY
+// replay count, re-submitting the SAME signed request must return the SAME
+// tx_id and debit the balance EXACTLY ONCE (the cached result is echoed
+// verbatim, never re-evaluated). Hard to enumerate by example
+// (amount × replay-count); a real defect here is a double-charge.
 import { randomUUID } from 'node:crypto'
 import fc from 'fast-check'
 import type { FastifyInstance } from 'fastify'

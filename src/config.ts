@@ -21,29 +21,30 @@ const EnvSchema = Type.Object({
   ]),
   DATABASE_POOL_MAX: Type.Integer({ minimum: 1, maximum: 200 }),
   DATABASE_POOL_MIN: Type.Integer({ minimum: 0 }),
-  // audit-1 FIX 3: bound pool-exhaustion waits and stuck queries (D19).
+  // Bound pool-exhaustion waits and stuck queries so a saturated pool or a
+  // hung backend fails fast instead of latching the latency budget.
   DATABASE_CONNECTION_TIMEOUT_MS: Type.Integer({ minimum: 1 }),
   DATABASE_STATEMENT_TIMEOUT_MS: Type.Integer({ minimum: 1 }),
-  // Pool connection lifecycle (pre-audit MEDIUM 2). keepAlive
-  // detects half-open TCP through NAT/firewall idle; maxLifetimeSeconds
-  // recycles long-lived connections so the "never-ending system" never pins a
-  // stale backend. Bounds: lifetime [60s, 24h], keepalive delay [0, 10m].
+  // Pool connection lifecycle. keepAlive detects half-open TCP through
+  // NAT/firewall idle; maxLifetimeSeconds recycles long-lived connections so
+  // the "never-ending system" never pins a stale backend. Bounds: lifetime
+  // [60s, 24h], keepalive delay [0, 10m].
   DATABASE_POOL_KEEPALIVE: Type.Boolean(),
   DATABASE_POOL_MAX_LIFETIME_SECONDS: Type.Integer({ minimum: 60, maximum: 86400 }),
   DATABASE_POOL_KEEPALIVE_INITIAL_DELAY_MS: Type.Integer({ minimum: 0, maximum: 600000 }),
   REQUEST_BODY_LIMIT_BYTES: Type.Integer({ minimum: 1024 }),
-  // D44: max (to - from) span accepted by the RTP endpoints, in days. The
+  // Max (to - from) span accepted by the RTP endpoints, in days. The
   // schema bound [1, 3650] guards the config itself (≤10y); the default 90
   // is the operational sweet spot (bounds worst-case aggregate cost).
   RTP_MAX_RANGE_DAYS: Type.Integer({ minimum: 1, maximum: 3650 }),
-  // D46: interval (ms) between scheduled RTP-rollup worker passes. The
+  // Interval (ms) between scheduled RTP-rollup worker passes. The
   // schema bound [1000, 600000] keeps it sane (≥1s, ≤10m); the default
   // 60000 (1m) is the operational sweet spot for rollup freshness vs. load.
   RTP_REFRESH_INTERVAL_MS: Type.Integer({ minimum: 1000, maximum: 600000 }),
-  // phase d 3/3 (audit-4 N5): max ms graceful shutdown may take before the
-  // process force-exits (a hung onClose / in-flight request must not block
-  // until Docker's SIGKILL grace). Bound [1s, 60s]; default 10s (== Docker's
-  // default stop grace, so we exit just before it would SIGKILL).
+  // Max ms graceful shutdown may take before the process force-exits (a hung
+  // onClose / in-flight request must not block until Docker's SIGKILL grace).
+  // Bound [1s, 60s]; default 10s (== Docker's default stop grace, so we exit
+  // just before it would SIGKILL).
   SHUTDOWN_TIMEOUT_MS: Type.Integer({ minimum: 1000, maximum: 60000 }),
 })
 
@@ -90,8 +91,8 @@ export function loadConfig(): Config {
     const errors = [...Check.Errors(raw)].map((e) => `${e.path}: ${e.message}`)
     throw new ConfigError(`Invalid env configuration:\n  ${errors.join('\n  ')}`)
   }
-  // audit-4 L5: per-field bounds pass independently; a MIN > MAX pair would
-  // silently misconfigure the pg pool. Cross-check here so the entrypoint's
+  // Per-field bounds pass independently; a MIN > MAX pair would silently
+  // misconfigure the pg pool. Cross-check here so the entrypoint's
   // ConfigError handler fails fast at boot rather than degrading at runtime.
   if (raw.DATABASE_POOL_MIN > raw.DATABASE_POOL_MAX) {
     throw new ConfigError(

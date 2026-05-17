@@ -1,4 +1,4 @@
-// phase d 3/3 (D18) — property: HMAC is the entire trust boundary, so its
+// Property: HMAC is the entire trust boundary, so its
 // primitives must hold for ARBITRARY bytes/secrets, not just the spec §3
 // example vector. Properties: (1) determinism/idempotence — same (secret,body)
 // always yields the same lowercase-hex digest; (2) round-trip — a digest the

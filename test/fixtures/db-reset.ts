@@ -40,7 +40,7 @@ export async function resetDbForTest(opts: ResetOptions): Promise<void> {
     // TRUNCATE both — accounts must also be wiped or leftover test users
     // (probe-*, nobody-*) accumulate across runs. The composite FK between
     // actions and accounts allows a single multi-table TRUNCATE statement.
-    // The two D46 rollup tables have no FK to actions/accounts so they are
+    // The two RTP rollup tables have no FK to actions/accounts so they are
     // truncated in a separate statement (a single TRUNCATE listing FK-unrelated
     // tables is still valid, but keeping them apart documents the independence
     // and survives a future FK addition without a silent ordering hazard).
@@ -49,7 +49,7 @@ export async function resetDbForTest(opts: ResetOptions): Promise<void> {
     // Reset the singleton refresh-state to the pristine pre-backfill clock so
     // EVERY existing test stays on the raw read path (backfilled=false ⇒ the
     // overlay master switch falls back to the original raw query — identical
-    // behavior, 385 tests unaffected) and D46 tasks get a clean rollup slate.
+    // behavior) and rollup-aware tests get a clean rollup slate.
     // Defensively upsert id=1 first in case a test DB predates the migration
     // seed row (mirrors the worker's readState INSERT … ON CONFLICT).
     await ctx.db.execute(

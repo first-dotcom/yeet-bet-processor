@@ -10,9 +10,9 @@ const ACCEPTANCE_USER_ID = '8|USDT|USD'
 const ACCEPTANCE_CURRENCY = 'USD'
 const ACCEPTANCE_BALANCE = 74322001n
 
-// Bulk seed defaults (phase c brainstorm OPEN-B): 10k users, fixed 1,000,000
-// balance, single USD currency. Fixed balance ⇒ fully deterministic with no
-// RNG; deterministic ids `seed-user-{i}` (1-indexed). Env-overridable.
+// Bulk seed defaults: 10k users, fixed 1,000,000 balance, single USD
+// currency. Fixed balance ⇒ fully deterministic with no RNG; deterministic
+// ids `seed-user-{i}` (1-indexed). Env-overridable.
 const DEFAULT_USERS = 10_000
 const DEFAULT_BALANCE = 1_000_000n
 const CURRENCY = 'USD'

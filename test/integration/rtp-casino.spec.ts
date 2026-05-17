@@ -60,7 +60,7 @@ const win = (
   currency = 'USD',
 ): SeedActionRow => ({ userId, currency, actionType: 'win', amount, gameId, status, createdAt })
 
-// Casino row = per-user shape MINUS user_id (D44 §6).
+// Casino row = per-user shape MINUS user_id.
 interface CasinoItem {
   currency: string
   rounds: number
@@ -165,7 +165,7 @@ describe('rtp_casino_happy_path', () => {
 
   test('reused_game_id_across_users_counts_per_user', async () => {
     // Same game_id string for two users → 2 distinct (user,game) rounds,
-    // NOT 1 (proves the tuple, not a global DISTINCT game_id — D44 §8).
+    // NOT 1 (proves the tuple, not a global DISTINCT game_id).
     await boot(
       [acct('u1'), acct('u2')],
       [bet('u1', 'SHARED', 100n, IN), bet('u2', 'SHARED', 100n, IN)],
@@ -330,7 +330,7 @@ describe('rtp_casino_errors', () => {
   })
 
   test('impossible_date_feb30_returns_400_code_206', async () => {
-    // Verifies the sub-commit-2 strict calendar guard applies on this route.
+    // Verifies the strict calendar guard applies on this route.
     await boot([], [])
     const res = await call({ from: '2026-02-30T00:00:00Z', to: TO })
     expect(res.statusCode).toBe(400)

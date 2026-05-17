@@ -4,9 +4,9 @@ import { computeRtpUsers } from '../services/rtp.service.js'
 
 // `rtpMaxRangeDays` plumbs in via Fastify plugin options (the hmacPlugin
 // `{ secret }` pattern) — db is read off the app-decorated `fastify.db`
-// exactly like process.route.ts. No response schema (D44 §6): the bigint
-// sums must flow through the app-wide stringifyWithBigInt reply serializer,
-// which a response schema would bypass.
+// exactly like process.route.ts. No response schema: the bigint sums must
+// flow through the app-wide stringifyWithBigInt reply serializer, which a
+// response schema would bypass.
 export interface RtpUsersRouteOptions {
   rtpMaxRangeDays: number
 }
