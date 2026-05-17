@@ -115,8 +115,7 @@ export function loadConfig(): Config {
       console.warn(
         `[config] HMAC_SECRET is only ${secret.length} char(s). Use ≥ 32 random chars in production — it is the entire HMAC trust boundary.`,
       )
-    }
-    if (weak.has(secret)) {
+    } else if (weak.has(secret)) {
       console.warn(
         '[config] HMAC_SECRET appears to be an example/weak value. Replace it before any non-trivial deployment.',
       )

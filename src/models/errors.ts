@@ -107,15 +107,15 @@ export class InvalidTimeRangeError extends DomainError {
 }
 
 // D44 sub-decision 2 / DELIVERABLE 4: a malformed/tampered RTP pagination
-// cursor is a client INPUT error, not a time-range domain error and not a
-// {code,message} domain failure. Deliberately a plain Error carrying
-// statusCode:400 so the consolidated error handler's non-DomainError,
-// non-403, <500 branch emits the Fastify-default 400 envelope — parity with
-// the schema-validation 400 / invalid-JSON 400 paths already enumerated in
-// patterns.md "Structured-envelope discipline". No new ErrorCode: an invalid
-// cursor is not semantically a time-range error, so reusing 206 would be a
-// category error. The phase-d envelope normalization pass owns all
-// Fastify-default 400s as one decision.
+// cursor is a client INPUT error, not a time-range domain error. A plain
+// Error carrying statusCode:400 so the consolidated error handler's
+// non-DomainError, non-403, <500 branch handles it: post-BUG-9 (D47 §2)
+// that branch emits { code: 400, message: 'Invalid cursor' } (synthetic
+// code = HTTP status — NOT the old Fastify-default {statusCode,error,
+// message}), uniform with the schema-validation / invalid-JSON 400 paths
+// (patterns.md "Structured-envelope discipline"). No new ErrorCode: an
+// invalid cursor is not semantically a time-range error, so reusing 206
+// would be a category error.
 export class InvalidCursorError extends Error {
   readonly statusCode = 400
   constructor() {

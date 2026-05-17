@@ -55,13 +55,17 @@ describe('hmac_secret_strength_advisory', () => {
     expect(warn.mock.calls.flat().join(' ')).toMatch(/HMAC_SECRET is only 6 char/)
   })
 
-  test('known_weak_value_warns_when_not_test_env', () => {
+  test('short_weak_value_warns_exactly_once_not_double', () => {
     setBaseEnv()
     process.env.NODE_ENV = 'production'
-    process.env.HMAC_SECRET = 'test'
+    process.env.HMAC_SECRET = 'test' // 4 chars AND in the weak set
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     loadConfig()
-    expect(warn.mock.calls.flat().join(' ')).toMatch(/example\/weak value/)
+    // N1: the length gate and the weak-set advisory are mutually exclusive —
+    // a short weak value trips ONLY the length warning, never both.
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls.flat().join(' ')).toMatch(/HMAC_SECRET is only 4 char/)
+    expect(warn.mock.calls.flat().join(' ')).not.toMatch(/example\/weak value/)
   })
 
   test('strong_secret_emits_no_warning', () => {

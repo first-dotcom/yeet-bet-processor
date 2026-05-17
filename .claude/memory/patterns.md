@@ -25,7 +25,7 @@ bet+win are authoritatively covered here (b4-redux). Rollback was re-derived and
 - Pure HMAC helpers in `src/lib/hmac.ts` — no Fastify import
 - Thin Fastify wrapper in `src/plugins/hmac.ts`, wrapped with `fastify-plugin` so the parser + error handler apply globally
 - Plugin call removes ALL built-in parsers first (`removeAllContentTypeParsers()`) before installing its own. This kills Fastify's default text/plain parser too — without this, the HMAC layer is bypassable by a text/plain body (see [[decisions#D24]])
-- After installing the application/json HMAC parser, a catch-all `addContentTypeParser('*')` rejects every other content-type with HTTP 415 (Fastify default error envelope). Closes the defense-in-depth gap where non-JSON requests would otherwise reach the route handler without HMAC enforcement
+- After installing the application/json HMAC parser, a catch-all `addContentTypeParser('*')` rejects every other content-type with HTTP 415 (→ `{code:205,message}` — `UnsupportedMediaTypeError`, [[decisions#D35]]). Closes the defense-in-depth gap where non-JSON requests would otherwise reach the route handler without HMAC enforcement
 - Plugin takes `secret` via options (`{ secret: string }`) — server.ts passes `config.HMAC_SECRET`. Keeps the plugin pure/testable.
 - `crypto.timingSafeEqual` with length pre-check (function throws on mismatch — pre-check makes it safe)
 - Authorization header redacted from Pino logs
@@ -137,10 +137,10 @@ One widened `findActionsByIds` SELECT (incoming ids ∪ rollback original ids) s
 
 - One consolidated `setErrorHandler` lives in `src/plugins/error-handler.ts`, fp-wrapped; `src/server.ts` registers it AFTER plugins that throw (db, hmac) but before routes can reply to clients.
 - Plugins must NEVER call `setErrorHandler` themselves. Throw plain `Error` with `statusCode` (auth: 403) or a `DomainError` subclass (business rules) and let the consolidated handler shape the response.
-- Mapping rules:
-  - `statusCode === 403` → empty `text/plain` body (HMAC contract)
-  - `instanceof DomainError` → `{ code, message }` with HTTP status from `httpStatusForCode(code)`: 100→400, 103→404, 200/201/202→422
-  - everything else → `reply.send(err)` (Fastify default 5xx/4xx envelope)
+- Mapping rules (full surface in "Structured-envelope discipline" below — keep the two in sync):
+  - `statusCode === 403` → empty `text/plain` body (HMAC contract) — the ONLY non-`{code,message}` response; MUST stay the first branch
+  - `instanceof DomainError` → `{ code, message }` at `httpStatusForCode(code)`: 100/204/206 → 400, 103/200/201/202 → 422, 205 → 415 (**103 → 422 since [[decisions#D47]]** — was 404; the old 404 envelope-collided with route-miss 404s)
+  - everything else (non-domain, non-403) → the consolidated handler normalizes to `{ code, message }` with a synthetic `code` = HTTP status (route-miss/unknown-method → `{code:404,…}` via `setNotFoundHandler`; 5xx message-scrubbed). **Never `reply.send(err)`** — that re-leaks the Fastify `{statusCode,error,message}` shape (the BUG-6/7/9 regression closed by [[decisions#D47]] §2)
 - `httpStatusForCode` lives in the same plugin and switches on the values from `models/errors.ts`'s `ErrorCode` frozen object. Use an exhaustive `switch` with a `never` guard — TypeScript will fail at compile time if a new `ErrorCode` is added without mapping, preventing silent 500s.
 - Within-request duplicate `action_id` is caught at the route layer (`src/routes/process.route.ts`) BEFORE the service runs. Throws `DuplicateActionIdError` (code 200 / HTTP 422) — see [[decisions#D20]]. Service stays focused on atomic batches of distinct actions; route-layer dedupe keeps the contract clean. Cross-request idempotency arrives in b6.
 

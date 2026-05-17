@@ -378,13 +378,23 @@ if (isEntrypoint()) {
       rtpWorker: { enabled: true, refreshIntervalMs: config.RTP_REFRESH_INTERVAL_MS },
     })
 
-    const onSignal = (signal: string): Promise<void> =>
-      gracefulShutdown(signal, {
+    // audit N2: single-shot guard. A second signal/fatal arriving while a
+    // shutdown is already in flight must be a no-op — not a second
+    // gracefulShutdown (which would arm a second timer, call app.close()
+    // again, and race a second process.exit). onSignal flips `terminating`
+    // synchronously before gracefulShutdown runs, so any later signal/fatal
+    // short-circuits. gracefulShutdown/handleFatal themselves are unchanged.
+    let terminating = false
+    const onSignal = (signal: string): Promise<void> => {
+      if (terminating) return Promise.resolve()
+      terminating = true
+      return gracefulShutdown(signal, {
         close: () => app.close(),
         exit: (code) => process.exit(code),
         log: app.log,
         timeoutMs: config.SHUTDOWN_TIMEOUT_MS,
       })
+    }
     process.on('SIGTERM', () => {
       void onSignal('SIGTERM')
     })
@@ -393,10 +403,15 @@ if (isEntrypoint()) {
     })
     // Last-resort fail-safes: a stray throw/rejection must log + cleanly tear
     // down (docker-compose then restarts), never silently wedge the process.
+    // The `terminating` short-circuit also suppresses a duplicate log.fatal +
+    // force-exit when a fatal fires during an in-flight shutdown (onSignal's
+    // own guard already makes the inner runShutdown a no-op).
     process.on('uncaughtException', (err) => {
+      if (terminating) return
       handleFatal('uncaughtException', { err }, app.log, onSignal, (code) => process.exit(code))
     })
     process.on('unhandledRejection', (reason) => {
+      if (terminating) return
       handleFatal('unhandledRejection', { reason }, app.log, onSignal, (code) => process.exit(code))
     })
 
