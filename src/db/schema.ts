@@ -99,3 +99,113 @@ export const actions = pgTable(
     check('chk_amount_non_negative', sql`"amount" IS NULL OR "amount" >= 0`),
   ],
 )
+
+// D46 (+ hourly-bucket amendment) — RTP rollup tables. Maintained
+// ASYNCHRONOUSLY by the scheduled single-writer refresh worker (later D46
+// tasks). They pre-aggregate the slow full-window RTP scans into per-bucket
+// rows so the casino/unfiltered reports become O(buckets) instead of O(rows).
+//
+// BUCKET GRANULARITY = UTC HOUR. The D46 re-benchmark proved the worst-case
+// window extending into the still-being-written current day forced a ~24h raw
+// `actions` re-aggregate (the D19 adversarial miss). Shrinking the rollup
+// bucket from a calendar DAY to a UTC HOUR cuts that worst-case raw tail ~24×.
+//
+// CRITICAL CONSISTENCY CONTRACT (reconciliation gate — A2/A3/A4 MUST agree):
+// `bucket` = the UTC hour-start instant of each row's bucket. The worker (A2)
+// writes it as `date_trunc('hour', created_at AT TIME ZONE 'UTC') AT TIME
+// ZONE 'UTC'`; the slice helper (A3) emits UTC-hour-aligned `timestamptz`
+// bounds; the read overlay (A4) compares interior buckets against those same
+// aligned values. If any of the three disagree on the hour-start definition,
+// the overlay silently double-counts or drops a boundary bucket. This task
+// only DEFINES the column as `timestamptz NOT NULL` (no default — the worker
+// always supplies it explicitly).
+//
+// Naming: `_bucket` (not `_hourly`) is deliberate — the slice helper is being
+// generalized to a configurable bucket size and sub-hourly is a documented
+// fallback (D46 amendment fallback F). The name must not lie if granularity
+// changes.
+//
+// schema.ts stays the canonical source — every column/default/PK/CHECK/index
+// drizzle CAN model is declared here so `drizzle-kit generate` stays
+// drift-free (D43 sub-4). The only curated migration-SQL addition is the
+// rtp_refresh_state singleton seed row (DATA, invisible to drizzle's snapshot
+// — same discipline as 0001/0002).
+
+// Per-(user,currency,UTC-bucket) rollup. PK (user_id, currency, bucket);
+// the (currency, bucket) index serves the casino rollup's per-bucket scan /
+// currency filter.
+export const rtpUserBucket = pgTable(
+  'rtp_user_bucket',
+  {
+    userId: text('user_id').notNull(),
+    currency: text('currency').notNull(),
+    // bucket = UTC hour-start instant; worker/overlay/slice-helper MUST agree
+    // (reconciliation gate). No default — the worker always supplies it.
+    bucket: timestamp('bucket', { withTimezone: true }).notNull(),
+    totalBet: bigint('total_bet', { mode: 'bigint' }).notNull().default(sql`0`),
+    totalWin: bigint('total_win', { mode: 'bigint' }).notNull().default(sql`0`),
+    rounds: bigint('rounds', { mode: 'bigint' }).notNull().default(sql`0`),
+    rolledBackBetTotal: bigint('rolled_back_bet_total', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+    rolledBackWinTotal: bigint('rolled_back_win_total', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.currency, t.bucket] }),
+    index('rtp_user_bucket_currency_bucket_idx').on(t.currency, t.bucket),
+    check(
+      'chk_rtp_user_bucket_nonneg',
+      sql`"total_bet" >= 0 AND "total_win" >= 0 AND "rounds" >= 0 AND "rolled_back_bet_total" >= 0 AND "rolled_back_win_total" >= 0`,
+    ),
+  ],
+)
+
+// Casino-wide per-(currency,UTC-bucket) rollup. One row per (currency,
+// bucket) — the casino report sums these across the window (O(buckets)).
+// PK-only (no secondary index): the PK (currency, bucket) already covers the
+// windowed scan, matching the original casino-table rationale.
+export const rtpCasinoBucket = pgTable(
+  'rtp_casino_bucket',
+  {
+    currency: text('currency').notNull(),
+    // bucket = UTC hour-start instant; worker/overlay/slice-helper MUST agree
+    // (reconciliation gate). No default — the worker always supplies it.
+    bucket: timestamp('bucket', { withTimezone: true }).notNull(),
+    totalBet: bigint('total_bet', { mode: 'bigint' }).notNull().default(sql`0`),
+    totalWin: bigint('total_win', { mode: 'bigint' }).notNull().default(sql`0`),
+    rounds: bigint('rounds', { mode: 'bigint' }).notNull().default(sql`0`),
+    rolledBackBetTotal: bigint('rolled_back_bet_total', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+    rolledBackWinTotal: bigint('rolled_back_win_total', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.currency, t.bucket] }),
+    check(
+      'chk_rtp_casino_bucket_nonneg',
+      sql`"total_bet" >= 0 AND "total_win" >= 0 AND "rounds" >= 0 AND "rolled_back_bet_total" >= 0 AND "rolled_back_win_total" >= 0`,
+    ),
+  ],
+)
+
+// Single-row refresh-state ledger for the worker. id is pinned to 1 by the
+// chk_rtp_refresh_state_singleton CHECK (one row only). `cutoff` is the
+// high-water mark of already-rolled-up actions; `backfilled` flips true once
+// the initial historical backfill completes. The singleton seed row
+// (id = 1) is inserted as curated DATA in the migration.
+export const rtpRefreshState = pgTable(
+  'rtp_refresh_state',
+  {
+    id: smallint('id').primaryKey(),
+    cutoff: timestamp('cutoff', { withTimezone: true })
+      .notNull()
+      .default(sql`'1970-01-01 00:00:00+00'`),
+    lastRefreshAt: timestamp('last_refresh_at', { withTimezone: true }),
+    backfilled: boolean('backfilled').notNull().default(false),
+  },
+  () => [check('chk_rtp_refresh_state_singleton', sql`"id" = 1`)],
+)

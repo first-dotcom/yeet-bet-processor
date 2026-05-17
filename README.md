@@ -178,8 +178,9 @@ The per-row aggregate is a **single-pass** query using PostgreSQL `FILTER`:
   keyset / `GROUP BY` tuple (no sort step), prunes irrelevant rows, and covers
   the aggregate payload. (drizzle-orm 0.44 can't model `INCLUDE`, so that
   clause is hand-curated in `0002_rtp_index.sql`; schema.ts stays canonical
-  for everything drizzle can model.) Scale rationale + partitioning/rollup
-  escalation: `.claude/memory/decisions.md#D37`/`#D44`.
+  for everything drizzle can model.) Scale rationale + the shipped rollup
+  overlay: `.claude/memory/decisions.md#D37`/`#D44`/`#D46` (see "RTP scale
+  architecture" under Performance).
 
 ## Architecture
 
@@ -310,6 +311,10 @@ host-vs-container split below is deliberate.
 | `DATABASE_POOL_MAX` | `20` (code default) | pg pool max connections | both |
 | `DATABASE_POOL_MIN` | `2` (code default) | pg pool min connections | both |
 | `REQUEST_BODY_LIMIT_BYTES` | `65536` (code default) | max request body size | both |
+| `DATABASE_CONNECTION_TIMEOUT_MS` | `5000` (code default) | pg pool: max ms to wait acquiring a connection before erroring (bounds pool-exhaustion stalls — D43/audit-1 FIX 3) | both |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | `5000` (code default) | pg per-connection `statement_timeout` (ms); also couples the RTP worker's cutoff lag (`decisions.md#D46` §1) | both |
+| `RTP_MAX_RANGE_DAYS` | `90` (code default) | max RTP report window span in days; over-cap → `400 {code:206}` (D44) | both |
+| `RTP_REFRESH_INTERVAL_MS` | `60000` (code default) | interval (ms) between scheduled RTP-rollup worker passes (D46); only effective in the production entrypoint (worker is default-disabled in tests/`buildApp`) | both |
 
 `NODE_ENV`, `PORT`, `DATABASE_URL`, `HMAC_SECRET` are hard-required —
 `config.ts` fails fast if any is unset. The rest have code defaults.
@@ -403,34 +408,104 @@ a Postgres tx, and more honest).
 
 **Results (dev workstation — numbers are machine-relative, spec §7):**
 
-| Scenario | p99 | req/s | Verdict |
+| Scenario | PRE-D46 p99 | POST-D46 p99 | Verdict |
 |---|---|---|---|
-| `/process` single bet | 69 ms | 1925 | **latency PASS** (< 100 ms); throughput env-bound¹ |
-| `/process` bet+win | 77 ms | 1814 | **latency PASS**; throughput env-bound¹ |
-| `/process` idempotency replay | 51 ms | 2806 | cached path faster than write — validates D8 |
-| RTP per-user **with `user_ids`** | **1.4 ms** | — | **PASS** (indexed seek; what the runner uses) |
-| RTP per-user, unfiltered 1st page | 525 ms² | — | miss — full-window aggregate |
-| RTP casino | 346 ms² (7-day) / 1.7 s (30-day) / 9.5 s (100-conn load) | — | miss — full-window aggregate |
+| `/process` single bet | 69 ms | **69 ms** (~1950 rps) | **latency PASS** (< 100 ms); throughput env-bound¹ |
+| `/process` bet+win | 77 ms | **80 ms** (~1817 rps) | **latency PASS**; throughput env-bound¹ |
+| `/process` idempotency replay | 51 ms | 53 ms (~2820 rps) | cached path faster than write — validates D8 |
+| RTP per-user **with `user_ids`** | 1.4 ms | **1.4 ms** | **PASS** (indexed seek; the runner's path; unchanged by D46) |
+| RTP casino 30-day, **single-query²** | 1.7 s | **5.5 ms** (realistic) / **1.8 ms** (worst-case) | **~310× / ~960×** — overlay == raw, proven at 2M |
+| RTP casino, **100 conns, realistic window³** | (miss) | **p99 22 ms** | **PASS** (~6600 rps) |
+| RTP per-user, **100 conns, realistic window³** | (miss) | **p99 43 ms** | **PASS** (~4000 rps) |
+| RTP casino, **100 conns, worst-case window⁴** | (miss) | **p99 29 ms** | **PASS** (~5400 rps) |
+| RTP per-user, **100 conns, worst-case window⁴** | (miss) | **p99 48 ms** | **PASS** (~2900 rps) |
 
-¹ **Throughput is environmental, not a code defect.** The API, Dockerised
-Postgres, the autocannon client and Node all share one laptop's cores; latency
-(the code-sensitive metric) passes with headroom and `non-2xx = 0` (HMAC + the
-full tx path correct under load). Per D45 §8 these are machine-relative.
+¹ **Throughput is environmental, not a code defect** (and **unchanged by
+D46** — the rollup worker is async/single-writer, off the hot path: `non-2xx =
+0`, identical latency). API + Dockerised Postgres + autocannon + Node share one
+laptop's cores; latency (the code-sensitive metric) passes with headroom (D45 §8).
 
-² Fair single-query `EXPLAIN ANALYZE` (clean 2M rows, no concurrency). The
-indexed **`user_ids` path is 1.4 ms** — the schema + `actions_rtp_idx` are
-sound. The misses are *exclusively* the inherently seek-less full-window
-aggregates (casino; unfiltered per-user) — **precisely the limitation
-[`decisions.md#D44`](.claude/memory/decisions.md) §13 consciously deferred to
-this benchmark as the escalation gate.** The gate fired as designed.
+² Fair single-query `EXPLAIN ANALYZE`, clean 2M rows, faithful parameterized
+repo SQL, post-`ANALYZE`. The rollup **interior** scan is **0.04–0.15 ms** —
+the O(window)→O(days) win. Overlay results are byte-for-byte equal to the raw
+query at 2M (casino + all 976/1000 users, every page, both windows) —
+correctness *proven*, not asserted (plus the reconciliation suite — 40
+scenarios + 1 fast-check property test, incl. an exact hour-boundary seam
+test). PRE-D46 these were the
+seek-less full-window aggregates D44 §13 deferred to the escalation gate.
 
-**RTP scale fix — LOCKED, ships next.** A **scheduled worker rollup**
-(`rtp_user_daily` + `rtp_casino_daily`, two-level, single-writer → casino
-becomes O(days), < 200 ms at billions of rows; additive totals incl. cross-day
-rollback; a round-entity table for exact `rounds`). Designed and locked across
-five brainstorm rounds; **implementation is the next sub-commit** (not in this
-one). This sub-commit (f2) ships the benchmark + seed:bench infrastructure and
-records the miss honestly rather than hiding it.
+³ **The operative case.** A realistic historical report — window `to` at a
+*past* UTC bucket boundary ≤ the worker's high-water mark — is served
+**purely from the rollup**. Clean RTP-only load (no writes), post-`ANALYZE`:
+p99 stays **5→22 ms (casino) / 9→43 ms (per-user) across 25→100
+connections** — D19 (< 200 ms) **PASS at full 100-conn load with wide
+margin** (~6600 / 4000 rps).
+
+⁴ **Worst case — now also PASS (the hourly refinement).** A window
+extending past the ≈6 s high-water mark into the *current still-being-written
+bucket* serves that one bucket raw from `actions` **by design** (a bucket
+still receiving writes cannot be rollup-served; reconciliation proves the
+overlay exact). The original **daily** rollup made that "one bucket" a whole
+*day* (≈37 K rows) → on this dev laptop it saturated and **missed D19 at ≥50
+conns** (casino 406 ms / per-user 556 ms @ 100c — surfaced honestly as a
+documented per-pattern miss, *not* relabelled a pass; an even-earlier
+"benchmark self-pollution" claim was wrong and was retracted). **Option A
+(brainstormed, user-approved): the bucket is now a UTC *hour*** — the
+worst-case raw tail shrinks ~24× (≈1.5 K rows). Re-benchmark: casino
+**8→29 ms** / per-user **16→48 ms** across 25→100 conns → **D19 PASS at
+full 100-conn load** (~5400 / 2900 rps; non-2xx = 0; ~14× better than daily
+@ 100c). The hard gate (adversarial 100c casino *and* per-user p99 < 200 ms)
+**PASSES (29 / 48 ms)** — no escalation to sub-hourly (Option F) needed; F
+stays a documented fallback. Native monthly `actions` partitioning (below)
+remains the billion-row production complement. Full dual-window curve +
+EXPLAIN diagnostic + the honest daily→hourly history:
+[`scripts/benchmark-results.md`](scripts/benchmark-results.md).
+
+### RTP scale architecture (D46)
+
+The casino / unfiltered-per-user reports were inherently seek-less full-window
+aggregates (O(rows-in-window)). D46 makes them **O(buckets)** with a
+**scheduled single-writer rollup worker** + an exact **read overlay**. The
+rollup bucket is a **UTC hour** (Option A — see footnote ⁴; sub-hourly is a
+**code-only** fallback, not a config toggle: the `RTP_BUCKET_SECONDS = 3600`
+constant in the slice helper `src/lib/rtp-window.ts` **and** the matching unit
+in the worker's `date_trunc` (`src/services/rtp-refresh.service.ts`) must
+change together — documented for completeness, not needed: hourly passes D19
+at 100c with headroom):
+
+- **Rollup tables** `rtp_user_bucket` / `rtp_casino_bucket` — per
+  `(user[,]currency,UTC-hour-bucket)` pre-aggregated metrics, plus a singleton
+  `rtp_refresh_state(cutoff, backfilled)` high-water mark.
+- **The worker** (`src/services/rtp-refresh.service.ts`) runs on an interval
+  (one in-process instance; `RTP_REFRESH_INTERVAL_MS`, default 60 s) under a
+  Postgres advisory xact-lock (single-writer, off the `/process` hot path). It
+  **recompute-overwrites** every affected `(user,currency,bucket)` cell from
+  the raw `actions` ground truth (not additive deltas) — idempotent, so worker
+  re-runs, crash recovery, and cross-bucket rollback corrections can never
+  corrupt a total. A one-time chunked backfill rolls up all history at boot
+  (≈173 s for 2M rows; read path raw-falls-back until done), then sets
+  `backfilled = true`, then `ANALYZE`s the rollup tables (planner stats).
+- **Why it's exact.** The read path tiles the half-open `[from, to)` window
+  into *interior whole UTC-hour buckets* (served from the rollup — cheap,
+  O(buckets)) + *≤ 2 partial edge buckets* + *the post-`cutoff` recency tail*
+  (both served raw from `actions`). Recompute-overwrite ⇒ each rollup cell
+  equals the raw aggregate of that bucket exactly; the overlay SUMs interior +
+  raw slices and computes `rtp` in SQL with the same `ROUND/COALESCE/NULLIF`
+  semantics — so every read is **bit-equal to the pre-D46 raw query** (proven
+  by the reconciliation suite (40 scenarios + 1 fast-check property test)
+  incl. an exact hour-boundary ±1 ms seam test, and a byte-for-byte
+  overlay == raw check across all users at 2M). While
+  `backfilled = false` the read path safely falls back to the raw query
+  (identical behaviour).
+- **Documented residual.** `rounds` is `COUNT(DISTINCT game_id)`, which is
+  **non-additive across a bucket boundary**: when the *same* `game_id` is
+  reused in two different UTC-hour buckets, the overlay's per-bucket distinct
+  counts sum to one more than a single whole-window `COUNT(DISTINCT)`. This is
+  deterministic, **zero in tests / the runner / all normal play** (a round's
+  `game_id` is unique), and is exactly the already-documented
+  cross-round-reuse known gap (spec §6-definable: "a round = a distinct
+  `(user,currency,game_id)`"). Pinned by reconciliation tests `s24`/`s24b`.
+  See [`decisions.md#D46`](.claude/memory/decisions.md).
 
 ## Production roadmap
 
@@ -449,7 +524,7 @@ runs tests/runner/benchmark.
 - TLS termination, reverse proxy, and secrets management — out of scope for a
   take-home; expected to live at the deployment/infra layer.
 - Security audit (lock-timeout, property tests) → **phase d**.
-- **RTP scale escalation — gate FIRED (phase-f benchmark), fix LOCKED, ships next sub-commit (`decisions.md#D44 §13`/`#D46`).** The phase-f benchmark confirmed the casino / unfiltered-per-user full-window aggregate misses p99 < 200 ms at 2M rows (the indexed `user_ids` path is 1.4 ms — sound). Locked fix: a **scheduled single-writer worker rollup** — `rtp_user_daily` + `rtp_casino_daily` (additive totals, incl. cross-day rollback; casino → O(days)) + a round-entity `rtp_round` table for exact `rounds` (exact for all legitimate/spec/tested behaviour; residual confined to the already-documented cross-round-reuse gap). Native `created_at`-range partitioning of `actions` (monthly) is the complementary production add. Implementation deferred to a fresh session.
+- **RTP scale escalation — gate FIRED (phase-f benchmark), fix SHIPPED (`decisions.md#D46`).** The phase-f benchmark fired the D44 §13 gate (casino / unfiltered-per-user full-window aggregate missed p99 < 200 ms at 2M rows; the indexed `user_ids` path was always 1.4 ms — sound). **D46 implemented the scheduled single-writer worker rollup** — `rtp_user_bucket` + `rtp_casino_bucket` (per UTC-hour bucket — Option A), recompute-overwrite (idempotent; controller-locked deviation from the plan's "additive" wording — see the D46 amendment), casino → O(buckets), with an exact interior/edge/recency read overlay (40 reconciliation scenarios + 1 fast-check property test + a byte-for-byte overlay==raw check at 2M prove correctness). Re-benchmark (dual-window, honest): the daily rollup delivered the algorithmic win but a window spanning the still-written current day still missed D19 at ≥50 conns on dev hw (documented, not bundled); the **hourly-bucket refinement** (Option A, brainstormed + user-approved) shrank the worst-case raw tail ~24× and **CLOSED that miss** — both the realistic and the worst-case window now **PASS D19 at full 100-conn load** (casino p99 22 / 29 ms, per-user 43 / 48 ms; single-query 1.7 s → ~2–5 ms; `/process` unchanged). Hard gate (adversarial 100c casino + per-user p99 < 200 ms): **PASS** — no sub-hourly (Option F) escalation needed. **Future production add (NOT in this repo, stock-PG compose):** native monthly range-partitioning of `actions` by `created_at` — bounds the per-partition index + the overlay's raw edge bucket forever at billion-row scale (the rollup makes the interior O(buckets); partitioning keeps the raw edge/recency slices and the 1.4 ms `user_ids` seek cheap regardless of total history).
 - **RTP snapshot-isolated pagination** (cross-page transactional consistency — `decisions.md#D44` §11).
 - **RTP window-wide `SUM` > `MAX_SAFE_INTEGER`** — string/decimal-encode large integer sums on the report wire.
 - **ETag / `Cache-Control` on the RTP report endpoints** (reads are cacheable; deferred for the take-home).

@@ -7,12 +7,6 @@ export interface HmacPluginOptions {
   secret: string
 }
 
-declare module 'fastify' {
-  interface FastifyRequest {
-    rawBody?: Buffer
-  }
-}
-
 const httpError = (statusCode: number, message: string): Error =>
   Object.assign(new Error(message), { statusCode })
 
@@ -30,7 +24,6 @@ const hmac: FastifyPluginAsync<HmacPluginOptions> = async (fastify, opts) => {
     if (!verifyHmac(req.headers.authorization, body, secret)) {
       return parseDone(httpError(403, 'Forbidden'))
     }
-    req.rawBody = body
     if (body.length === 0) return parseDone(null, {})
     try {
       parseDone(null, JSON.parse(body.toString('utf8')))

@@ -29,6 +29,10 @@ const EnvSchema = Type.Object({
   // schema bound [1, 3650] guards the config itself (≤10y); the default 90
   // is the operational sweet spot (bounds worst-case aggregate cost).
   RTP_MAX_RANGE_DAYS: Type.Integer({ minimum: 1, maximum: 3650 }),
+  // D46: interval (ms) between scheduled RTP-rollup worker passes. The
+  // schema bound [1000, 600000] keeps it sane (≥1s, ≤10m); the default
+  // 60000 (1m) is the operational sweet spot for rollup freshness vs. load.
+  RTP_REFRESH_INTERVAL_MS: Type.Integer({ minimum: 1000, maximum: 600000 }),
 })
 
 export type Config = Static<typeof EnvSchema>
@@ -54,6 +58,7 @@ export function loadConfig(): Config {
     DATABASE_STATEMENT_TIMEOUT_MS: Number(process.env.DATABASE_STATEMENT_TIMEOUT_MS ?? 5000),
     REQUEST_BODY_LIMIT_BYTES: Number(process.env.REQUEST_BODY_LIMIT_BYTES ?? 65536),
     RTP_MAX_RANGE_DAYS: Number(process.env.RTP_MAX_RANGE_DAYS ?? 90),
+    RTP_REFRESH_INTERVAL_MS: Number(process.env.RTP_REFRESH_INTERVAL_MS ?? 60000),
   }
   if (!Check.Check(raw)) {
     const errors = [...Check.Errors(raw)].map((e) => `${e.path}: ${e.message}`)

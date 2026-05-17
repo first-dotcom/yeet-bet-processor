@@ -360,6 +360,20 @@ function userIdFor(userIndex: number): string {
   return `seed-user-${userIndex}`
 }
 
+// D44 §2 `user_ids` schema cap. The runner queries the per-user RTP endpoint
+// in `user_ids`-filtered batches of exactly this size so it rides the fast
+// (~1.4 ms) indexed path and bypasses the D46 rollup/overlay entirely
+// (D46 §3). Pure + exported so the chunking is unit-testable.
+export const USER_IDS_BATCH_MAX = 100
+
+export function chunkUserIds(userIds: string[], size: number): string[][] {
+  const batches: string[][] = []
+  for (let i = 0; i < userIds.length; i += size) {
+    batches.push(userIds.slice(i, i + size))
+  }
+  return batches
+}
+
 // ============================================================
 // PRE-FLIGHT (D45 §3 — abort if any driven account is unseeded)
 // ============================================================
@@ -489,30 +503,58 @@ async function fetchCasinoRtp(
   return row.rtp
 }
 
+// Per-user RTP verification reads `/reports/rtp/users` in `user_ids`-filtered
+// batches of ≤100 (D44 §2 cap), NOT by cursor-paging the unfiltered endpoint.
+// D46 §3: the `user_ids`-filtered query is the fast (~1.4 ms) indexed path and
+// is intentionally UNCHANGED by D46 — it bypasses the rollup/overlay machinery
+// entirely, so the runner verifies correctly whether or not the rollup worker
+// has run. Filters travel in the body on every request (D44 §10); the cursor
+// is position-only, so each in-batch page re-echoes the same `user_ids`. A
+// batch of ≤100 distinct users normally fits one page, but we still follow
+// `next_cursor` defensively so a future limit/shape change can't silently
+// truncate a batch. Chunks are disjoint user-id sets ⇒ no cross-batch dupes;
+// order is not global but verify() is order-independent (D45 §4).
 async function fetchAllUserRtp(
   cfg: RunnerConfig,
   window: { from: string; to: string },
 ): Promise<RtpUserItem[]> {
+  const drivenUserIds = Array.from({ length: cfg.users }, (_, k) => userIdFor(k + 1))
+  const batches = chunkUserIds(drivenUserIds, USER_IDS_BATCH_MAX)
   const rows: RtpUserItem[] = []
-  let cursor: string | undefined
-  const maxPages = Math.ceil(cfg.users / 100) + 2
-  for (let page = 0; page < maxPages; page++) {
-    const body: Record<string, unknown> = {
-      from: window.from,
-      to: window.to,
-      currency: cfg.currency,
-      limit: 100,
+  for (const batch of batches) {
+    let cursor: string | undefined
+    // A ≤100-user batch needs ≤ ceil(100/limit) pages; +2 absorbs any future
+    // limit/shape change. Per-batch guard mirrors the original termination
+    // check (throws RunnerError rather than looping forever).
+    const maxPages = Math.ceil(USER_IDS_BATCH_MAX / 100) + 2
+    let terminated = false
+    for (let page = 0; page < maxPages; page++) {
+      const body: Record<string, unknown> = {
+        from: window.from,
+        to: window.to,
+        currency: cfg.currency,
+        user_ids: batch,
+        limit: 100,
+      }
+      if (cursor) body.cursor = cursor
+      const data = (await jsonOrThrow(
+        await postJson(cfg, '/reports/rtp/users', body),
+        '/reports/rtp/users',
+      )) as { items: RtpUserItem[]; next_cursor: string | null }
+      rows.push(...data.items)
+      if (!data.next_cursor) {
+        terminated = true
+        break
+      }
+      cursor = data.next_cursor
     }
-    if (cursor) body.cursor = cursor
-    const data = (await jsonOrThrow(
-      await postJson(cfg, '/reports/rtp/users', body),
-      '/reports/rtp/users',
-    )) as { items: RtpUserItem[]; next_cursor: string | null }
-    rows.push(...data.items)
-    if (!data.next_cursor) return rows
-    cursor = data.next_cursor
+    if (!terminated) {
+      throw new RunnerError(
+        'user RTP pagination did not terminate within the expected page bound for a user_ids batch',
+      )
+    }
   }
-  throw new RunnerError('user RTP pagination did not terminate within the expected page bound')
+  return rows
 }
 
 const RTP_TARGET = 0.95

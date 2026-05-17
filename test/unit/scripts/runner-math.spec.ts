@@ -3,6 +3,8 @@ import {
   type Outcome,
   PAYOUT_SIGMA,
   PAYOUT_TABLE,
+  USER_IDS_BATCH_MAX,
+  chunkUserIds,
   deriveUserSeed,
   deterministicUuid,
   gameIdFor,
@@ -141,6 +143,38 @@ describe('deterministic ids', () => {
       for (let r = 1; r <= 50; r++) ids.add(gameIdFor(42, u, r))
     }
     expect(ids.size).toBe(500)
+  })
+})
+
+describe('user_ids batching (D44 §2 cap / D46 §3 — fast indexed path)', () => {
+  test('batch_cap_is_the_d44_maxItems_100', () => {
+    expect(USER_IDS_BATCH_MAX).toBe(100)
+  })
+
+  test('chunk_splits_into_at_most_100_per_batch', () => {
+    const ids = Array.from({ length: 250 }, (_, k) => `seed-user-${k + 1}`)
+    const batches = chunkUserIds(ids, USER_IDS_BATCH_MAX)
+    expect(batches).toHaveLength(3)
+    expect(batches[0]).toHaveLength(100)
+    expect(batches[1]).toHaveLength(100)
+    expect(batches[2]).toHaveLength(50)
+    for (const b of batches) expect(b.length).toBeLessThanOrEqual(USER_IDS_BATCH_MAX)
+  })
+
+  test('chunk_is_lossless_disjoint_and_order_preserving', () => {
+    const ids = Array.from({ length: 250 }, (_, k) => `seed-user-${k + 1}`)
+    const flat = chunkUserIds(ids, USER_IDS_BATCH_MAX).flat()
+    expect(flat).toEqual(ids)
+    expect(new Set(flat).size).toBe(ids.length)
+  })
+
+  test('chunk_handles_exact_multiple_and_small_inputs', () => {
+    expect(chunkUserIds([], 100)).toEqual([])
+    expect(chunkUserIds(['a'], 100)).toEqual([['a']])
+    const exact = Array.from({ length: 200 }, (_, k) => `u-${k}`)
+    const b = chunkUserIds(exact, 100)
+    expect(b).toHaveLength(2)
+    expect(b.every((x) => x.length === 100)).toBe(true)
   })
 })
 
