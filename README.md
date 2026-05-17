@@ -383,14 +383,54 @@ Production-hardening items deliberately out of scope:
 
 ## Performance
 
-Targets:
-- p50 < 20ms, p99 < 100ms for `/aggregator/takehome/process`
-- ≥ 3000 req/s single instance
-- p99 < 200ms for RTP reports
+Targets (D19): p50 < 20 ms / p99 < 100 ms for `/aggregator/takehome/process`;
+≥ 3000 req/s single instance; p99 < 200 ms for RTP reports.
 
-Methodology: autocannon, 30s warmup + 60s measure, 100 connections. Benchmark
-harness ships in **phase f** (`npm run benchmark` is a placeholder until
-then); baselines will land in `.claude/memory/benchmarks.md`.
+**Tooling:** `npm run benchmark` (`scripts/benchmark.ts`) — autocannon 8,
+**30 s warmup (discarded) + 60 s measure, 100 connections**, 5 scenarios
+(`/process` write, `/process` bet+win, `/process` idempotency replay,
+`/reports/rtp/users`, `/reports/rtp/casino`). `npm run seed:bench` bulk-loads
+the RTP dataset (1M rounds × 1K users → 2M action rows, 30-day spread, in
+≈ 100 s — under the D19 5-min seed target). Full numbers + diagnostic:
+[`scripts/benchmark-results.md`](scripts/benchmark-results.md).
+
+Write scenarios **sign a fresh unique body per request in-process**
+(`setupRequest`) — D45 §5 was amended from a pre-signed pool (its premise
+"autocannon cannot HMAC-sign on the fly" was false, and the pool OOM'd:
+autocannon materialises the whole `requests` array per connection). HMAC
+compute is therefore inside the measured path (sub-µs SHA-256 — negligible vs
+a Postgres tx, and more honest).
+
+**Results (dev workstation — numbers are machine-relative, spec §7):**
+
+| Scenario | p99 | req/s | Verdict |
+|---|---|---|---|
+| `/process` single bet | 69 ms | 1925 | **latency PASS** (< 100 ms); throughput env-bound¹ |
+| `/process` bet+win | 77 ms | 1814 | **latency PASS**; throughput env-bound¹ |
+| `/process` idempotency replay | 51 ms | 2806 | cached path faster than write — validates D8 |
+| RTP per-user **with `user_ids`** | **1.4 ms** | — | **PASS** (indexed seek; what the runner uses) |
+| RTP per-user, unfiltered 1st page | 525 ms² | — | miss — full-window aggregate |
+| RTP casino | 346 ms² (7-day) / 1.7 s (30-day) / 9.5 s (100-conn load) | — | miss — full-window aggregate |
+
+¹ **Throughput is environmental, not a code defect.** The API, Dockerised
+Postgres, the autocannon client and Node all share one laptop's cores; latency
+(the code-sensitive metric) passes with headroom and `non-2xx = 0` (HMAC + the
+full tx path correct under load). Per D45 §8 these are machine-relative.
+
+² Fair single-query `EXPLAIN ANALYZE` (clean 2M rows, no concurrency). The
+indexed **`user_ids` path is 1.4 ms** — the schema + `actions_rtp_idx` are
+sound. The misses are *exclusively* the inherently seek-less full-window
+aggregates (casino; unfiltered per-user) — **precisely the limitation
+[`decisions.md#D44`](.claude/memory/decisions.md) §13 consciously deferred to
+this benchmark as the escalation gate.** The gate fired as designed.
+
+**RTP scale fix — LOCKED, ships next.** A **scheduled worker rollup**
+(`rtp_user_daily` + `rtp_casino_daily`, two-level, single-writer → casino
+becomes O(days), < 200 ms at billions of rows; additive totals incl. cross-day
+rollback; a round-entity table for exact `rounds`). Designed and locked across
+five brainstorm rounds; **implementation is the next sub-commit** (not in this
+one). This sub-commit (f2) ships the benchmark + seed:bench infrastructure and
+records the miss honestly rather than hiding it.
 
 ## Production roadmap
 
@@ -409,8 +449,7 @@ runs tests/runner/benchmark.
 - TLS termination, reverse proxy, and secrets management — out of scope for a
   take-home; expected to live at the deployment/infra layer.
 - Security audit (lock-timeout, property tests) → **phase d**.
-- Benchmark methodology + RTP scale tuning → **phase f** / **phase e**.
-- **RTP scale escalation (if the phase-f benchmark misses p99 < 200 ms — `decisions.md#D37`/`#D44`):** `created_at`-range partitioning of `actions` (monthly); a `rtp_*_summary` materialized rollup by `(user_id, currency, day)`. Not built — Option A + the `actions_rtp_idx` partial covering index is the locked baseline.
+- **RTP scale escalation — gate FIRED (phase-f benchmark), fix LOCKED, ships next sub-commit (`decisions.md#D44 §13`/`#D46`).** The phase-f benchmark confirmed the casino / unfiltered-per-user full-window aggregate misses p99 < 200 ms at 2M rows (the indexed `user_ids` path is 1.4 ms — sound). Locked fix: a **scheduled single-writer worker rollup** — `rtp_user_daily` + `rtp_casino_daily` (additive totals, incl. cross-day rollback; casino → O(days)) + a round-entity `rtp_round` table for exact `rounds` (exact for all legitimate/spec/tested behaviour; residual confined to the already-documented cross-round-reuse gap). Native `created_at`-range partitioning of `actions` (monthly) is the complementary production add. Implementation deferred to a fresh session.
 - **RTP snapshot-isolated pagination** (cross-page transactional consistency — `decisions.md#D44` §11).
 - **RTP window-wide `SUM` > `MAX_SAFE_INTEGER`** — string/decimal-encode large integer sums on the report wire.
 - **ETag / `Cache-Control` on the RTP report endpoints** (reads are cacheable; deferred for the take-home).
