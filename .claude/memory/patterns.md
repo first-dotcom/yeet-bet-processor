@@ -6,7 +6,7 @@ Patterns adopted in this codebase. Follow these. Deviate only with strong reason
 
 ## Canonical walk (wire-shape-correct — authoritative; see [[decisions#D38]], [[decisions#D39]], [[decisions#D40]])
 
-Authoritative for bet+win (b4-redux) and rollback (b5-redux). The "Rollback handling", "Pre-rollback handling", and "Three-way action union" sections below are the active versions ([[decisions#D40]]).
+Authoritative for bet+win and rollback (see [[decisions#D40]]). The "Rollback handling", "Pre-rollback handling", and "Three-way action union" sections below are the active versions ([[decisions#D40]]).
 
 **Wire shape.** Request envelope: `{ user_id, currency, game?, game_id?, finished?, actions? }`. `game`/`game_id` are envelope-level, REQUIRED when `actions` present; `finished` is envelope-level and OPTIONAL (D39 — absent ⇒ persisted `null`; audit metadata only, no gating — "a HINT, not a STATE"). bet/win action = `{ action:'bet'|'win', action_id, amount }` (no per-action game_id/finished). No `actions` (or empty) ⇒ balance lookup → `{ balance }`. Success-with-actions response (exact field order): `{ game_id, transactions:[{action_id, tx_id}], balance }` — no `status` on the wire. `game_id` is opaque **text**, not a UUID.
 
@@ -60,11 +60,11 @@ Why: Drizzle rolls the ENTIRE callback back if you throw inside, which would wip
 
 **Post-commit assertions outside the tx ([[bugs#BUG-11]] / [[decisions#D43]] sub-decision 5).** Defensive invariant checks must NOT live in the tx callback (a throw there wipes the audit/rejection INSERTs). The tx returns a `TxCommitted` intermediate (`{kind:'committed', balance, verdicts, insertedRows}`); the response builder and its `internal:` assertions run post-commit, so a defensive throw aborts the request (→ 500, message-scrubbed per [[bugs#BUG-13]]) without un-committing rows. Only the `23505/actions_pkey` race throws in-tx (pg already auto-aborted) → `IdempotencyConflictError`.
 
-Lock: `tx.select().from(accounts).where(...).for('update').limit(1)` — pessimistic row lock serialising concurrent writers per account row. Sufficient for the b3 and b4 mixed-batch concurrency probes (no double-counting under 10 parallel POSTs).
+Lock: `tx.select().from(accounts).where(...).for('update').limit(1)` — pessimistic row lock serialising concurrent writers per account row. Sufficient for the bet and mixed-batch concurrency probes (no double-counting under 10 parallel POSTs).
 
 `finished: boolean | null` (nullable bool) — preferred over text-encoded; spec §2.1 doesn't pin persistence semantics, so use the natural type.
 
-### Rollback handling (b5-redux — active; [[decisions#D40]])
+### Rollback handling (active; [[decisions#D40]])
 
 Rollback classification is FUSED into the in-request-order resolution walk — NOT a pre-pass (in-batch sibling resolution is order-dependent). bet/win classification stays the pre-pass (NEW/REPLAY/MISMATCH by action_id; rollback identity = `original_action_id`, amount excluded as server-derived). The walk maintains `inBatchTargets` (action_id → effective `{actionType,amount,scope,status}`; a NEW bet/win registers `applied`; an applied rollback overlays its **target** as `rolled_back` **and** registers its **own** `action_id` as `{actionType:'rollback',status:'applied'}` so a same-batch rollback-of-that-rollback classifies **201** at any chain depth — [[bugs#BUG-12]] / [[decisions#D43]] sub-decision 6) and `inBatchPendingClaims` (original_action_ids a same-batch pre-rollback claimed).
 
@@ -74,15 +74,15 @@ All rollback rows persist a fresh `tx_id` (Q1) EXCEPT 201/202 `rejected` rows (`
 
 Pass 1 = Σ over NEW **applied bets** only (rollback credits/debits and matched-noop bets NEVER raise the funding gate — extends the [[decisions#D21]]-amended anti-abuse line). Pass 2 walks per-action deltas in request order; a rollback-of-win debit can trip the non-negative floor, a credit cannot. Persist order: insert NEW rows → `markRolledBack(targetIds)` (so a same-batch sibling target exists as `applied` before the `WHERE status='applied'` transition) → `updateBalance`. The service guards `if (targetIds.length>0) markRolledBack(...)` ([[bugs#BUG-8]]).
 
-## Pre-rollback handling (b5-redux — active; [[decisions#D40]])
+## Pre-rollback handling (active; [[decisions#D40]])
 
 The bet/win noop check runs BEFORE Pass 1 (a matched-noop is excluded from `totalBet`). Match sources: (a) committed `pre_rollback_pending` rows whose `originalActionId == bet/win.action_id`, **scope-matched** to `(userId,currency)` via `findPendingPreRollbacksForActionIds` (a stray pre-rollback in another account does NOT suppress this bet); (b) an in-batch pending claim from an earlier same-batch rollback. A match → status `noop_matched_pre_rollback`, real amount, `originalActionId` NULL, fresh `tx_id`, delta 0; the pending row stays `pre_rollback_pending` forever ([[decisions#D9]]). The `FOR UPDATE` lock + in-tx ordering closes the bet-applies-then-rollback-sees-applied race (`H3_parallel_rollback_and_bet_same_action_id_one_wins`).
 
 **D30.5:** matched-noop is a non-event — it persists as `noop_matched_pre_rollback` even when a sibling fails Pass 1/Pass 2 (a non-event cannot be rejected for insufficient funds). The ONLY exception is `balance_overflow` (204), a pre-write guard that persists nothing (D30.5 is scoped to funding/floor code 100, not overflow).
 
-One widened `findActionsByIds` SELECT (incoming ids ∪ rollback original ids) serves the classifier AND rollback target resolution; one batched `findPendingPreRollbacksForActionIds` serves the bet/win noop check AND the rollback D30-item-3 check. +1 SELECT vs b4-redux, batched (not N+1).
+One widened `findActionsByIds` SELECT (incoming ids ∪ rollback original ids) serves the classifier AND rollback target resolution; one batched `findPendingPreRollbacksForActionIds` serves the bet/win noop check AND the rollback D30-item-3 check. +1 SELECT vs the bet/win path, batched (not N+1).
 
-## Three-way action union (b5-redux — active; [[decisions#D40]])
+## Three-way action union (active; [[decisions#D40]])
 
 `ActionSchema = Type.Union([Bet, Win, Rollback])`. TypeBox `Type.Union` → JSON-Schema `anyOf`; the three branches are disjoint by the `action` literal and each is `additionalProperties:false`. Under the project Ajv config (`removeAdditional:false, coerceTypes:false, allErrors:false`) a valid action matches exactly one branch; any unknown field/type fails all three → HTTP 400. No Ajv `discriminator`/`oneOf` needed. Rollback wire shape = 3 fields ONLY (`action, action_id, original_action_id`) — no amount/game_id/finished ([[decisions#D31]]). Internal `Action` widened to `BetAction | WinAction | RollbackAction`; the route maps via a 3-way ternary.
 
@@ -107,7 +107,7 @@ One widened `findActionsByIds` SELECT (incoming ids ∪ rollback original ids) s
 
 - Acceptance scenarios A–J use the spec's canonical `8|USDT|USD` / USD / 74322001 account and MUST NOT be parameterised (they verify spec compliance).
 - All non-acceptance tests seed their OWN isolated user via `resetDbForTest({ accountsToSeed: [{...}] })`. Pattern: per-`describe` `const TEST_USER = \`<describe>-${Date.now()}\`` (or a `let probeUser` per test); per-describe `beforeEach`/`afterEach` for app lifecycle.
-- Rationale: validation failures should signal validation bugs, not seed drift; acceptance failures should signal spec bugs. Isolating users separates those failure modes (pre-b4.1, every non-acceptance test mutated the canonical row → confusing seed-related debugging).
+- Rationale: validation failures should signal validation bugs, not seed drift; acceptance failures should signal spec bugs. Isolating users separates those failure modes (an earlier setup had every non-acceptance test mutating the canonical row → confusing seed-related debugging).
 - No-seed tests pass `accountsToSeed: []`. Multi-account tests pass all needed. Concurrency probes use `\`probe-<scope>-${Date.now()}-${rand}\``.
 - File parallelism stays off ([[bugs#BUG-5]]); isolation removes the SHARED-ROW race, serial spec files cost ~4s (negligible).
 
@@ -127,9 +127,9 @@ One widened `findActionsByIds` SELECT (incoming ids ∪ rollback original ids) s
 - Mapping (full surface in "Structured-envelope discipline" — keep in sync):
   - `statusCode === 403` → empty `text/plain` body (HMAC contract) — the ONLY non-`{code,message}` response; MUST stay the first branch.
   - `instanceof DomainError` → `{ code, message }` at `httpStatusForCode(code)`: 100/204/206 → 400, 103/200/201/202 → 422, 205 → 415 (**103 → 422 since [[decisions#D47]]** — was 404; the old 404 collided with route-miss 404s).
-  - everything else (non-domain, non-403) → normalized to `{ code, message }` with synthetic `code` = HTTP status (route-miss/unknown-method → `{code:404}` via `setNotFoundHandler`; 5xx message-scrubbed). **Never `reply.send(err)`** — re-leaks the Fastify `{statusCode,error,message}` shape (the BUG-6/7/9 regression closed by [[decisions#D47]] §2).
+  - everything else (non-domain, non-403) → normalized to `{ code, message }` with synthetic `code` = HTTP status (route-miss/unknown-method → `{code:404}` via `setNotFoundHandler`; 5xx message-scrubbed). **Never `reply.send(err)`** — re-leaks the Fastify `{statusCode,error,message}` shape (the envelope-leak regression closed by [[decisions#D47]] §2).
 - `httpStatusForCode` switches on `models/errors.ts`'s `ErrorCode` frozen object with an exhaustive `switch` + `never` guard — a new `ErrorCode` without a mapping fails compile (no silent 500s).
-- Within-request duplicate `action_id` is caught at the route layer BEFORE the service runs → `DuplicateActionIdError` (code 200 / HTTP 422), [[decisions#D20]]. Cross-request idempotency ships in b3-redux ([[decisions#D38]]; b6 eliminated).
+- Within-request duplicate `action_id` is caught at the route layer BEFORE the service runs → `DuplicateActionIdError` (code 200 / HTTP 422), [[decisions#D20]]. Cross-request idempotency ships with bet processing ([[decisions#D38]]; no separate replay phase needed).
 
 ## BigInt reply serializer
 
@@ -202,7 +202,7 @@ When a service's contract is "do NOT call helper X in scenario Y", the service e
 
 ## Structured-envelope discipline (every error is `{code,message}` except 403)
 
-Every error the API emits is `{code,message}`. Domain failures route through `setErrorHandler` as a `DomainError` → `{code,message}` at the `httpStatusForCode`-mapped status. **Phase d 2/3 ([[decisions#D47]] §2) closed the BUG-6/7/9 class:** `setErrorHandler` ALSO normalizes every non-domain, non-403 error to the same shape, and a global `setNotFoundHandler` does the same for route-miss/unknown-method. Synthetic `code` = the HTTP status (NOT a new `ErrorCode` — the domain set stays 100/103/200/201/202/204/205/206; domain vs synthetic disambiguated by range/context). The ONLY deliberate exception is HMAC-auth failure (403, empty body — spec contract, [[bugs#BUG-1]]); it MUST stay the first branch. Content-type-parser errors DO route through `setErrorHandler`.
+Every error the API emits is `{code,message}`. Domain failures route through `setErrorHandler` as a `DomainError` → `{code,message}` at the `httpStatusForCode`-mapped status. **[[decisions#D47]] §2 closed the envelope-leak class:** `setErrorHandler` ALSO normalizes every non-domain, non-403 error to the same shape, and a global `setNotFoundHandler` does the same for route-miss/unknown-method. Synthetic `code` = the HTTP status (NOT a new `ErrorCode` — the domain set stays 100/103/200/201/202/204/205/206; domain vs synthetic disambiguated by range/context). The ONLY deliberate exception is HMAC-auth failure (403, empty body — spec contract, [[bugs#BUG-1]]); it MUST stay the first branch. Content-type-parser errors DO route through `setErrorHandler`.
 
 Normalized surface (every path emits `{code,message}`, synthetic `code` = HTTP status):
 
@@ -216,7 +216,7 @@ New *domain* failure paths: throw/`done(...)` a `DomainError` with a reserved `E
 
 ---
 
-## RTP report endpoints (phase e — [[decisions#D44]])
+## RTP report endpoints ([[decisions#D44]])
 
 Read-only aggregate endpoints:
 
@@ -230,7 +230,7 @@ Read-only aggregate endpoints:
 
 ---
 
-## RTP scheduled rollup (phase f — [[decisions#D46]])
+## RTP scheduled rollup ([[decisions#D46]])
 
 Pre-aggregates the seek-less full-window RTP scans into per-`(scope, currency, UTC-hour-bucket)` rollup rows so casino / unfiltered-per-user reads become O(buckets):
 

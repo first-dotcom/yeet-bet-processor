@@ -58,50 +58,49 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 ## Memory — read before implementing
 
 - `.claude/memory/decisions.md` — every spec-silent decision with rationale (D1–D47). Read this for full context; the index below is a pointer, not a substitute.
-- `.claude/memory/patterns.md` — code patterns to follow.
+- `.claude/memory/patterns.md` — code patterns to follow..
 - `.claude/memory/bugs.md` — gotchas to avoid (BUG-1..13, all CLOSED/RESOLVED).
-- `.claude/memory/benchmarks.md` — performance baselines.
 
 **Decision index (one line each — see decisions.md for the entry):**
 
 - D1–D17 — foundational, closed: rollback semantics (D1, cross-round known gap), account model (D2/D3), error codes (D5), rounds rule (D6/T8), idempotency (D7/D8), HMAC-in-parser (D17).
-- D18 — test strategy; fast-check deferred to phase d/f (amended).
+- D18 — test strategy; fast-check deferred (amended).
 - D19 — performance targets (process p99<100ms / ≥3000rps; RTP p99<200ms).
 - D20–D36 — bet/win/rollback contract: batch atomicity (D21), win permissive (D22), spec arithmetic drift D/F (D23), non-JSON 415 (D24), rollback state table (D25/D29), cross-scope 202 (D26), pre-rollback (D30), schemas (D31/D32), codes 204/205 (D34/D35). D27/D33 RETIRED, D28 ABSORBED (all by D38).
-- D37 — RTP scale strategy deferred to phase e (closed by D44).
-- D38 — wire-shape correction track; supersedes parts of D21/D25/D27/D28/D30/D31/D33.
+- D37 — RTP scale strategy deferred (closed by D44).
+- D38 — wire-shape correction; supersedes parts of D21/D25/D27/D28/D30/D31/D33.
 - D39 — win + balance-range guard + `finished` optional.
-- D40 — b5-redux rollback; closes the rollback set, scenarios A–J ship.
-- D41 — Docker + seed tooling (phase c); closes D15.
+- D40 — rollback; closes the rollback set, scenarios A–J ship.
+- D41 — Docker + seed tooling; closes D15.
 - D42 — `actions` maxItems:100 cap.
-- D43 — pre-phase-e audit cycle (1–4); closes BUG-10..13, partially closes D18.
-- D44 — RTP report endpoints (phase e); closes D37. New code 206.
-- D45 — game runner + benchmark (phase f). §5 AMENDED (f2: sign-on-the-fly).
-- D46 — RTP read-scale: scheduled hourly-bucket rollup + read overlay. SHIPPED (phase f 3/3); see the D46 implementation amendment.
-- D47 — phase d 2/3 API polish: 103 → HTTP 422; BUG-9 closed (uniform `{code,message}`); `/ready` probe; HMAC_SECRET weak-boot WARN.
+- D43 — comprehensive audit cycle; closes BUG-10..13, partially closes D18.
+- D44 — RTP report endpoints; closes D37. New code 206.
+- D45 — game runner + benchmark. §5 AMENDED (sign-on-the-fly).
+- D46 — RTP read-scale: scheduled hourly-bucket rollup + read overlay. SHIPPED; see the D46 implementation amendment.
+- D47 — API polish: 103 → HTTP 422; BUG-9 closed (uniform `{code,message}`); `/ready` probe; HMAC_SECRET weak-boot WARN.
 
 ## Requirements checklist
 
 - [x] HMAC-SHA256 over raw bytes, constant-time, 403 on failure
-- [x] POST /aggregator/takehome/process — wire-shape correction track complete (balance b2 / bet+idempotency b3-redux / win b4-redux / rollback+pre-rollback+in-batch b5-redux; all scenarios A–J). See [[decisions#D38]], [[decisions#D39]], [[decisions#D40]].
+- [x] POST /aggregator/takehome/process — wire-shape correction complete (balance lookup / bet + idempotency / win / rollback + pre-rollback + in-batch resolution; all scenarios A–J). See [[decisions#D38]], [[decisions#D39]], [[decisions#D40]].
 - [x] POST /reports/rtp/users — per-user RTP (D44; keyset cursor, currency/user_ids filters)
 - [x] POST /reports/rtp/casino — casino-wide RTP (D44; one row per currency, no pagination)
 - [x] GET /health — unauthenticated
 - [x] Atomic batch per request (single Postgres transaction)
 - [x] Bet/win/rollback semantics per spec §2.1
-- [x] Pre-rollback (rollback before original → original noop'd) — b5
+- [x] Pre-rollback (rollback before original → original noop'd)
 - [x] Idempotency on action_id; rejection cached (Stripe pattern) — action-type-discriminated identity tuple
-- [ ] Non-negative balance globally
+- [x] Non-negative balance globally
 - [x] Cross-round exploit documented as known gap with failing test (`process.spec.ts → d1_cross_round_exploit_documented_as_known_gap`)
 - [x] RTP excludes rolled-back from sums; rolled-back tracked separately (D44 §9)
 - [x] T8: rounds = unique game_ids with ≥1 surviving applied bet (D44 §8; casino = `COUNT(DISTINCT (user_id,game_id))`)
-- [x] Docker Compose boots clean (phase C, D41)
-- [x] Seed script creates accounts — `scripts/seed.ts` (idempotent + `--fresh`); `scripts/seed-bench.ts` bulk RTP dataset (f2)
+- [x] Docker Compose boots clean (D41)
+- [x] Seed script creates accounts — `scripts/seed.ts` (idempotent + `--fresh`); `scripts/seed-bench.ts` bulk RTP dataset
 - [x] RTP runner ~95%, ±1% tolerance — `scripts/runner.ts` (D45)
 - [~] Performance: process p99 PASS (<100ms); throughput env-bound on dev laptop (D45 §8 — documented, not a code defect); RTP hourly rollup PASSES D19 at full 100-conn for BOTH realistic and adversarial windows (D46 amendment pt 8). `[~]` retained only for the env-bound `/process` throughput caveat.
-- [ ] Security: HMAC constant-time, no secret in logs, parameterized SQL, no negative balance under load
+- [x] Security: HMAC constant-time, no secret in logs, parameterized SQL, no negative balance under load
 
-**Phase status:** A–F + d complete. **Phase 3 (submission polish) in flight: 3a internal .md polish → 3b README → 3c source comments.** Absolute test counts live in `test-results.txt` (gitignored) per [[decisions#D43]] sub-decision 13 — committed docs stay count-free. Native monthly `actions` partitioning = remaining production roadmap (D46 §4).
+**Status:** All implementation complete (bet processing, RTP, Docker, runner/benchmark, security/API polish). A documentation-cleanup pass is in progress. Absolute test counts live in `test-results.txt` (gitignored) per [[decisions#D43]] sub-decision 13 — committed docs stay count-free. Native monthly `actions` partitioning = remaining production roadmap (D46 §4).
 
 ## Quick reference
 
@@ -109,7 +108,7 @@ TypeScript, Node 22+, Fastify 5, Drizzle + node-postgres, PostgreSQL 16, TypeBox
 
 **Action status enum:** `applied | rejected | rolled_back | pre_rollback_pending | noop_matched_pre_rollback`
 
-**Action types:** mixed bet+win+rollback batches permitted (D27 retired, D38). bet/win + rollback all ship (b3/b4/b5-redux). b6 eliminated — idempotency ships in b3-redux (scenario H is a bet replay).
+**Action types:** mixed bet+win+rollback batches permitted (D27 retired by D38). bet, win, and rollback all ship. Idempotency ships with bet processing (scenario H is a bet replay; no separate replay phase needed).
 
 **Error codes:**
 - 100 = insufficient_funds (HTTP 400)

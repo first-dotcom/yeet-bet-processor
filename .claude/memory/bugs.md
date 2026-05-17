@@ -28,7 +28,7 @@ Subtle bugs hit during development. Each entry: symptom, root cause, prevention,
 
 ---
 
-### BUG-3: Fastify default Ajv `removeAdditional: 'all'` hides extra-field rejection — RESOLVED (b2.1)
+### BUG-3: Fastify default Ajv `removeAdditional: 'all'` hides extra-field rejection — RESOLVED
 
 **Symptom:** `additionalProperties: false` + an extra field returned 200, not 400. A client typo (`usr_id`) was silently stripped and processed as a partial object.
 
@@ -64,7 +64,7 @@ Subtle bugs hit during development. Each entry: symptom, root cause, prevention,
 
 ---
 
-### BUG-6: 415 response envelope leaked Fastify defaults — RESOLVED (b5.1, [[decisions#D35]])
+### BUG-6: 415 response envelope leaked Fastify defaults — RESOLVED ([[decisions#D35]])
 
 **Symptom:** The catch-all content-type parser ([[decisions#D24]]) rejected non-JSON with the Fastify-default 415 envelope `{"statusCode":415,...}` — inconsistent with the project's `{code,message}`.
 
@@ -74,7 +74,7 @@ Subtle bugs hit during development. Each entry: symptom, root cause, prevention,
 
 ---
 
-### BUG-7: Sum-overflow guard returned Fastify default envelope — RESOLVED (b5.1, [[decisions#D34]])
+### BUG-7: Sum-overflow guard returned Fastify default envelope — RESOLVED ([[decisions#D34]])
 
 **Symptom:** `process.route.ts` rejected an over-`MAX_SAFE_INTEGER` batch with a raw `Error & { statusCode: 400 }` → Fastify-default envelope. Same class as [[bugs#BUG-6]]; visible once `DomainError`-shaped 400s landed beside it.
 
@@ -94,23 +94,23 @@ Subtle bugs hit during development. Each entry: symptom, root cause, prevention,
 
 ---
 
-### BUG-9: "Invalid JSON" path leaked the Fastify default envelope — CLOSED (phase d 2/3, [[decisions#D47]])
+### BUG-9: "Invalid JSON" path leaked the Fastify default envelope — CLOSED ([[decisions#D47]])
 
-**Symptom:** A valid HMAC + malformed JSON body failed with a raw `Error & { statusCode: 400 }` → Fastify-default envelope. Last raw-`Error` exit besides the deliberate 403. Same class as the closed [[bugs#BUG-6]]/[[bugs#BUG-7]]; pre-dates b5.
+**Symptom:** A valid HMAC + malformed JSON body failed with a raw `Error & { statusCode: 400 }` → Fastify-default envelope. Last raw-`Error` exit besides the deliberate 403. Same class as the closed [[bugs#BUG-6]]/[[bugs#BUG-7]].
 
 **Root cause:** `error-handler.ts` branched only on 403 and `DomainError`; the JSON-parse path fell through.
 
-**Resolution (phase d 2/3, [[decisions#D47]] §2):** the deferred one-pass normalization shipped. `setErrorHandler` normalizes EVERY non-domain, non-403 error to `{ code, message }` (synthetic `code` = HTTP status, NOT a new `ErrorCode`); a global `setNotFoundHandler` does the same for route-miss/unknown-method. Invalid-JSON 400 is now `{code:400,message:"Invalid JSON"}`. The 5xx message scrub (audit-4 M2) is preserved; the 403 empty-body path stays the single deliberate exception. Closes the BUG-6/7/9 envelope-inconsistency class. **Status: CLOSED.**
+**Resolution ([[decisions#D47]] §2):** the deferred one-pass normalization shipped. `setErrorHandler` normalizes EVERY non-domain, non-403 error to `{ code, message }` (synthetic `code` = HTTP status, NOT a new `ErrorCode`); a global `setNotFoundHandler` does the same for route-miss/unknown-method. Invalid-JSON 400 is now `{code:400,message:"Invalid JSON"}`. The 5xx message scrub is preserved; the 403 empty-body path stays the single deliberate exception. Closes the envelope-leak class. **Status: CLOSED.**
 
 ---
 
-### Audit note (b5.1): intentionally-retained unreferenced exports
+### Note: intentionally-retained unreferenced exports
 
-The b5.1 dead-export audit kept (not dead code): `ActionInput`/`BetActionInput`/`WinActionInput`/`RollbackActionInput` (the documented `Static<typeof …Schema>` aliases — patterns.md "Schemas") and `models/account.ts → canAfford` (the canonical pure-model example in patterns.md "Models", predates b5). Only the genuinely obsolete `BalanceLookupRequest` was removed. Recorded so a future audit doesn't re-flag these as accidental.
+A dead-export review kept (not dead code): `ActionInput`/`BetActionInput`/`WinActionInput`/`RollbackActionInput` (the documented `Static<typeof …Schema>` aliases — patterns.md "Schemas") and `models/account.ts → canAfford` (the canonical pure-model example in patterns.md "Models"). Only the genuinely obsolete `BalanceLookupRequest` was removed. Recorded so a future review doesn't re-flag these as accidental.
 
 ---
 
-### BUG-10: Uppercase-hex UUID `action_id` → HTTP 500 — CLOSED (audit-1, [[decisions#D43]])
+### BUG-10: Uppercase-hex UUID `action_id` → HTTP 500 — CLOSED ([[decisions#D43]])
 
 **Symptom:** A spec-valid uppercase-hex UUID (RFC 4122 §3 permits it on receipt) caused an uncaught 500. Silent face: a mixed-case `original_action_id` misclassified its rollback target as `pre_rollback_pending` instead of reversing it — wrong balance, no error.
 
@@ -122,7 +122,7 @@ The b5.1 dead-export audit kept (not dead code): `ActionInput`/`BetActionInput`/
 
 ---
 
-### BUG-11: Defensive throws inside the tx callback would silently abort the tx — CLOSED (audit-2, [[decisions#D43]])
+### BUG-11: Defensive throws inside the tx callback would silently abort the tx — CLOSED ([[decisions#D43]])
 
 **Symptom:** Two defensive assertions lived inside `db.transaction`. Unreachable today, but a future refactor making either reachable would silently roll back the whole callback — wiping audit/rejection rows and breaking [[decisions#D8]] replay history.
 
@@ -134,7 +134,7 @@ The b5.1 dead-export audit kept (not dead code): `ActionInput`/`BetActionInput`/
 
 ---
 
-### BUG-12: In-batch rollback-of-sibling-rollback misclassified as pre-rollback — CLOSED (audit-3, [[decisions#D43]])
+### BUG-12: In-batch rollback-of-sibling-rollback misclassified as pre-rollback — CLOSED ([[decisions#D43]])
 
 **Symptom:** Batch `[rollback r1→b1(applied), rollback r2→r1]` resolved `r2` as `pre_rollback_pending` instead of **201**. Cross-request the same shape was correct — only the same-batch case was wrong. The only real service-code defect of the audit cycle.
 
@@ -146,13 +146,13 @@ The b5.1 dead-export audit kept (not dead code): `ActionInput`/`BetActionInput`/
 
 ---
 
-### BUG-13: Unexpected 5xx echoed `err.message` to the client — CLOSED (audit-4, [[decisions#D43]])
+### BUG-13: Unexpected 5xx echoed `err.message` to the client — CLOSED ([[decisions#D43]])
 
 **Symptom:** The catch-all `reply.send(err)` serialized `err.message` for any non-`DomainError`, non-403 error — raw Postgres constraint/table names and post-commit `internal:` assertion strings reached clients.
 
 **Root cause:** Only 403 and `DomainError` had explicit branches; everything else fell through to Fastify's default serializer (message not hidden).
 
-**Prevention:** Any non-`DomainError`/non-403 error resolving to `≥500` replies with a generic constant message (Fastify-default *shape* at the time; later normalized to `{code:500,…}` by [[decisions#D47]] §2). Real error still logged at `error` level. Only the *leak* was urgent; the envelope-shape normalization was the separately-tracked [[bugs#BUG-9]] class.
+**Prevention:** Any non-`DomainError`/non-403 error resolving to `≥500` replies with a generic constant message (Fastify-default *shape* at the time; later normalized to `{code:500,…}` by [[decisions#D47]] §2). Real error still logged at `error` level. Only the *leak* was urgent; the envelope-shape normalization was the separately-tracked envelope-leak item ([[bugs#BUG-9]]).
 
 **Test:** `error-handler.spec.ts → unexpected_5xx_does_not_leak_error_message`, `domain_error_branch_still_precedes_the_5xx_scrub`. **Status: CLOSED** ([[decisions#D43]] sub-decision 10).
 
