@@ -21,7 +21,10 @@ export const accounts = pgTable(
     currency: text('currency').notNull(),
     balance: bigint('balance', { mode: 'bigint' }).notNull(),
   },
-  (t) => [primaryKey({ columns: [t.userId, t.currency] })],
+  (t) => [
+    primaryKey({ columns: [t.userId, t.currency] }),
+    check('chk_account_balance_non_negative', sql`"balance" >= 0`),
+  ],
 )
 
 // All five statuses declared now; b3-redux only writes 'applied' / 'rejected'.

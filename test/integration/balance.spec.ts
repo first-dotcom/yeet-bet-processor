@@ -70,11 +70,11 @@ describe('balance_unknown_user', () => {
     await app.close()
   })
 
-  test('unknown_user_returns_404_with_code_103', async () => {
+  test('unknown_user_returns_422_with_code_103', async () => {
     const unknownUserId = `nobody-${Date.now()}`
     const { rawBody, authHeader } = sign({ user_id: unknownUserId, currency: 'USD' })
     const res = await post(rawBody, authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 })
@@ -104,10 +104,10 @@ describe('composite_pk_insurance', () => {
     await app.close()
   })
 
-  test('same_user_different_currency_returns_404', async () => {
+  test('same_user_different_currency_returns_422', async () => {
     const { rawBody, authHeader } = sign({ user_id: TEST_USER, currency: 'EUR' })
     const res = await post(rawBody, authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 })

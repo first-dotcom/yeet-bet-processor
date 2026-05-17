@@ -68,7 +68,17 @@ storage). Node 22+ required.
 docker compose up -d db_test       # ephemeral test DB on localhost:5434
 npm run db:migrate:test            # apply schema to the test DB
 npm test                           # vitest — spec A–J + negative-path matrix (count in test-results.txt)
+npm run coverage                   # vitest + v8 coverage; text + HTML in coverage/, thresholds enforced
 ```
+
+**Coverage.** `npm run coverage` runs the full suite under `@vitest/coverage-v8`
+and emits a text summary + an HTML report in `coverage/` (git-ignored). The
+thresholds in `vitest.config.ts` are pinned at the measured baseline so they
+**ratchet against regressions** — a drop fails CI; raise them only by adding
+tests, never lower them to make a run pass. Property-based suites
+(`test/property/`, fast-check, seed-pinned) cover invariants that are hard to
+enumerate by example: HMAC determinism/integrity, the RTP-window slice tiling,
+the rollback-inverse balance round-trip, and idempotent-replay no-double-charge.
 
 Test isolation rationale (dedicated container, tmpfs, `DATABASE_URL_TEST`
 resolved exclusively) is in `.claude/memory/patterns.md`.
@@ -203,7 +213,17 @@ See `CLAUDE.md` for the authoritative file layout and layer rules.
 | POST | `/aggregator/takehome/process` | HMAC | Action processing + balance lookup |
 | POST | `/reports/rtp/users` | HMAC | Per-user RTP |
 | POST | `/reports/rtp/casino` | HMAC | Casino-wide RTP |
-| GET | `/health` | none | Health probe |
+| GET | `/health` | none | Liveness — always `200 {status:"ok"}`, DB-independent |
+| GET | `/ready` | none | Readiness — `200 {status:"ready"}` / `503 {status:"not_ready"}` (DB-checked) |
+
+**`/health` vs `/ready` (pre-audit LOW 4, `decisions.md#D47`).** `/health` is
+**liveness only**: it never touches the DB and always returns 200, so it is
+safe as the container `HEALTHCHECK` + boot gate — a transient DB blip must not
+make the orchestrator kill an otherwise-live process (that turns a recoverable
+hiccup into an outage). `/ready` is the **readiness** probe: it runs a
+`SELECT 1` and returns `503 {status:"not_ready"}` when the DB is unreachable,
+so an orchestrator drains traffic from a replica whose DB is down. The probe
+never throws (it always answers a status, never a 500).
 
 ## Authentication
 
@@ -251,7 +271,7 @@ Domain errors return a `{ code, message }` body:
 | Code | Meaning | HTTP |
 |---|---|---|
 | 100 | Insufficient funds (also returned for a replay of a cached rejection) | 400 |
-| 103 | Account not found (unknown user_id / currency) | 404 |
+| 103 | Account not found (unknown user_id / currency) | 422 |
 | 200 | Idempotency conflict — replayed `action_id` with a different payload, or a within-request duplicate `action_id` | 422 |
 | 201 | Cannot roll back a rollback action (target is itself a rollback row) | 422 |
 | 202 | Original action is not in a rollback-able state (rejected / already rolled back / pending pre-rollback / noop-matched target, or cross-account scope mismatch — single generic message, no sub-case oracle) | 422 |
@@ -264,10 +284,22 @@ Codes **201 / 202** are active as of b5-redux (`decisions.md#D40`). Code **203**
 §2.1 (`decisions.md#D38`, Q5 Option E). Code **206** is active as of phase e
 (`decisions.md#D44`).
 
-HTTP-level:
-- 400: malformed JSON / validation
-- 403: HMAC auth failed (empty body)
-- 500: unexpected internal error
+Code **103** maps to **HTTP 422** (was 404 before phase d) — a missing account is
+an *unprocessable* well-formed request, semantically symmetric with 200/201/202,
+and the old 404 collided envelope-wise with route-miss 404s (`decisions.md#D47`).
+
+**Error envelope is uniform (`decisions.md#D47`, BUG-9 closed).** *Every* error
+response is `{ code, message }` — the **only** exception is HMAC-auth failure
+(HTTP 403, empty body — spec contract). Non-domain errors reuse the **HTTP
+status as a synthetic `code`** (not a new domain code; the domain set stays
+100/103/200/201/202/204/205/206):
+
+HTTP-level (all `{ code, message }`):
+- `{code:400}`: malformed JSON / schema validation / invalid RTP cursor
+- `{code:404, message:"Route not found"}`: unknown path / unregistered method
+- `{code:413}`: request body over the limit
+- 403: HMAC auth failed — **empty body** (the one deliberate non-`{code,message}` exception)
+- `{code:500, message:"Internal Server Error"}`: unexpected internal error (message scrubbed — no pg/internal leak)
 
 ## Acceptance scenarios
 
@@ -313,8 +345,12 @@ host-vs-container split below is deliberate.
 | `REQUEST_BODY_LIMIT_BYTES` | `65536` (code default) | max request body size | both |
 | `DATABASE_CONNECTION_TIMEOUT_MS` | `5000` (code default) | pg pool: max ms to wait acquiring a connection before erroring (bounds pool-exhaustion stalls — D43/audit-1 FIX 3) | both |
 | `DATABASE_STATEMENT_TIMEOUT_MS` | `5000` (code default) | pg per-connection `statement_timeout` (ms); also couples the RTP worker's cutoff lag (`decisions.md#D46` §1) | both |
+| `DATABASE_POOL_KEEPALIVE` | `true` (code default) | TCP keepalive on pooled connections — detects half-open TCP through NAT/firewall idle (`true`/`1` → on; anything else → off) (phase d) | both |
+| `DATABASE_POOL_KEEPALIVE_INITIAL_DELAY_MS` | `10000` (code default) | idle time (ms) before the first TCP keepalive probe (phase d) | both |
+| `DATABASE_POOL_MAX_LIFETIME_SECONDS` | `1800` (code default) | recycle a pooled connection after this many seconds so a never-ending process never pins a stale backend; bounds `[60, 86400]` (phase d) | both |
 | `RTP_MAX_RANGE_DAYS` | `90` (code default) | max RTP report window span in days; over-cap → `400 {code:206}` (D44) | both |
 | `RTP_REFRESH_INTERVAL_MS` | `60000` (code default) | interval (ms) between scheduled RTP-rollup worker passes (D46); only effective in the production entrypoint (worker is default-disabled in tests/`buildApp`) | both |
+| `SHUTDOWN_TIMEOUT_MS` | `10000` (code default) | max ms graceful shutdown may take before the process force-exits (a hung `onClose`/in-flight request must not block to Docker's SIGKILL); bounds `[1000, 60000]` (phase d, audit-4 N5) | both |
 
 `NODE_ENV`, `PORT`, `DATABASE_URL`, `HMAC_SECRET` are hard-required —
 `config.ts` fails fast if any is unset. The rest have code defaults.
@@ -385,6 +421,7 @@ Production-hardening items deliberately out of scope:
 8. **RTP pagination is sequential** — no skip-to-page-N capability (the industry-standard keyset trade-off at billion-row scale). Fix: keep a snapshot id or expose a bounded offset overlay.
 9. **RTP cross-page consistency** — the report is consistent within a page but not transactional across pages; concurrent writes may appear on subsequent pages. Fix: snapshot-isolated pagination (REPEATABLE READ held across pages, or a snapshot id encoded in the cursor).
 10. **Window-wide `SUM(amount)` can exceed `MAX_SAFE_INTEGER`** at billions of rows, even though each individual amount is in-range; the BigInt serializer would then throw → 500. At the seed/runner scale (≈1M rounds × 1K users) sums stay safe. Fix: string/decimal-encode large integer sums on the RTP wire.
+11. **Cross-account `action_id` existence signal (accepted residual, `decisions.md#D26`/#D47).** `action_id` is a *global* UUID. `/process` can reveal whether a given `action_id` exists *somewhere* in the system — never its amount, account, or state. Concretely: a rollback whose `original_action_id` matches another account's action returns **202** (canonical check order — scope-mismatch is generic, defeating per-sub-case state enumeration); a bet whose `action_id` collides with another account's action returns **200-conflict** (HTTP 422); a rollback for a genuinely-unknown `action_id` returns a **200 pre-rollback success** (spec scenarios I/J mandate this). This is a coarse "exists somewhere" oracle, bounded by: (a) the single-tenant trust model — one shared HMAC secret = one trusted aggregator caller; (b) 122-bit UUID unguessability — probing requires `action_id`s the caller already holds; (c) spec scenarios I/J *require* the pre-rollback-for-unknown behavior. No code change — a conscious design residual (`decisions.md#D26`/#D38 Q2). Fix (multi-tenant): scope `action_id` lookups by authenticated client.
 
 ## Performance
 

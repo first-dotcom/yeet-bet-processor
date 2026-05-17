@@ -249,17 +249,17 @@ Rule of thumb: anywhere a unit test asserts a boundary fn was NOT called, the se
 
 ## Structured-envelope discipline (every error is `{code,message}` except 403)
 
-Every error the API emits MUST go through the consolidated `setErrorHandler` as a `DomainError` → `{code,message}` at the mapped HTTP status. The ONLY deliberate exception is HMAC-auth failure (403, empty body — spec contract, [[bugs#BUG-1]]). Raw `Error & {statusCode}` thrown from a route or a content-type parser falls through to Fastify's default envelope (`{statusCode,error,message}`) — an inconsistency ([[bugs#BUG-6]] class). b5.1 closed the sum-overflow (204, [[decisions#D34]]) and 415 (205, [[decisions#D35]]) leaks. Content-type-parser errors DO route through `setErrorHandler` (pass a `DomainError` to the parser's `done` callback).
+Every error the API emits is the `{code,message}` envelope. Domain failures go through the consolidated `setErrorHandler` as a `DomainError` → `{code,message}` at the `httpStatusForCode`-mapped status. **Phase d 2/3 ([[decisions#D47]] §2) closed the BUG-6/BUG-7/BUG-9 class:** `setErrorHandler` ALSO normalizes every non-domain, non-403 error to the same `{code,message}` shape, and a global `setNotFoundHandler` does the same for route-miss/unknown-method. The synthetic `code` = the HTTP status (NOT a new `ErrorCode` — the domain set stays 100/103/200/201/202/204/205/206; domain vs synthetic is disambiguated by range/context). The ONLY deliberate exception is HMAC-auth failure (403, empty body — spec contract, [[bugs#BUG-1]]); it MUST stay the first branch. Content-type-parser errors DO route through `setErrorHandler` (pass the error to the parser's `done` callback).
 
-**Full Fastify-default-envelope surface (audit-4 L4/M1c — enumerated, accepted today, normalized in phase d).** Beyond the 403 empty-body exception, these paths still emit Fastify's `{statusCode,error,message}` envelope rather than `{code,message}`:
+**Normalized surface (BUG-9 CLOSED, [[decisions#D47]] §2).** Every path below now emits `{code,message}` (synthetic `code` = HTTP status):
 
-- **schema-validation 400** — Ajv body-schema rejection (the most common path); Fastify-default is informative for clients.
-- **invalid-JSON 400** — the `application/json` parser's malformed-body exit ([[bugs#BUG-9]], [[decisions#D36]]); HMAC-contract test pins its status.
-- **body-limit 413** — `FST_ERR_CTP_BODY_TOO_LARGE`, rejected before the parser/HMAC/schema ([[decisions#D42]] Body-limit interaction; `limits.spec.ts → production_body_limit_boundary`).
-- **route-miss 404 / wrong-method 405** — Fastify's not-found handler; never reaches `setErrorHandler`.
-- **unexpected 5xx** — any non-`DomainError`. The handler now **scrubs** `err.message` to a generic constant (audit-4 M2) so raw pg constraint/table names and `internal:` assertion strings never reach the client; the envelope *shape* stays Fastify-default (`{statusCode,error,message}`) but is leak-free. Real error logged at error level by Fastify.
+- **schema-validation 400 / invalid-JSON 400 / invalid-cursor 400** → `{code:400, message:<safe Fastify/parser text>}`.
+- **body-limit 413** (`FST_ERR_CTP_BODY_TOO_LARGE`, rejected before parser/HMAC/schema — [[decisions#D42]]; `limits.spec.ts → production_body_limit_boundary`) → `{code:413, message}`.
+- **route-miss 404 / unregistered-method** → the global `setNotFoundHandler` → `{code:404, message:"Route not found"}`.
+- **unexpected 5xx** — any non-`DomainError`: the audit-4 M2 **message scrub is preserved** (raw pg constraint/table names + post-commit `internal:` guard strings never reach the client) — ONLY the envelope shape changed → `{code:500, message:"Internal Server Error"}`. Real error still logged at error level.
+- **403 HMAC-auth failure** — the single deliberate non-`{code,message}` exception: empty body (spec contract, [[bugs#BUG-1]]); first branch in the handler.
 
-This whole set is a single [[bugs#BUG-9]]-class envelope-consistency item, deferred to **phase d** as one normalization pass (decide per-path: convert to `{code,message}` vs. document the Fastify-default as intentional). The 5xx **message scrub** is *not* deferred — it shipped in audit-4 M2 because it is an info-leak, distinct from the envelope-shape question. When adding any new *domain* failure path, throw/`done(...)` a `DomainError` subclass with a reserved `ErrorCode`; the `httpStatusForCode` exhaustive `never` guard then compile-forces a status mapping.
+When adding any new *domain* failure path, throw/`done(...)` a `DomainError` subclass with a reserved `ErrorCode`; the `httpStatusForCode` exhaustive `never` guard then compile-forces a status mapping. Non-domain 4xx/5xx need no `ErrorCode` — the handler synthesizes `code` from the HTTP status. Never reintroduce a raw `reply.send(err)` (that re-leaks the Fastify `{statusCode,error,message}` shape — the BUG-6/7/9 regression).
 
 ---
 

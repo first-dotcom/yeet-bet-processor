@@ -9,7 +9,6 @@ function httpStatusForCode(code: ErrorCode): number {
     case ErrorCode.INVALID_TIME_RANGE:
       return 400
     case ErrorCode.ACCOUNT_NOT_FOUND:
-      return 404
     case ErrorCode.IDEMPOTENCY_CONFLICT:
     case ErrorCode.ROLLBACK_OF_ROLLBACK:
     case ErrorCode.ORIGINAL_NOT_ROLLBACKABLE:
@@ -37,27 +36,38 @@ const errorHandler: FastifyPluginAsync = async (fastify) => {
         .send({ code: domain.code, message: domain.message })
       return
     }
-    // Non-DomainError, non-403. A 4xx (schema-validation 400, invalid-JSON
-    // 400 per BUG-9, body-limit 413) keeps the informative Fastify-default
-    // envelope — accepted today, normalized in phase d (BUG-9-class; see
-    // patterns.md "Structured-envelope discipline"). A 5xx / unknown error
-    // MUST NOT echo err.message to the client: raw pg errors carry constraint
-    // and table names, and the post-commit internal-invariant guards throw
-    // "internal: …" strings. Fastify has already logged the real error at
-    // error level for ops; the client gets a generic, leak-free body.
+    // BUG-9 CLOSED (phase d 2/3, D47): every remaining non-domain, non-403
+    // error is now normalized to the SAME { code, message } envelope as
+    // domain errors. `code` is the HTTP status — NOT a new ErrorCode (the
+    // domain set stays 100/103/200/201/202/204/205/206); domain vs synthetic
+    // is disambiguated by range/context. This closes the BUG-6/BUG-7/BUG-9
+    // envelope-inconsistency class enumerated in patterns.md.
     const resolved =
       typeof (err as { statusCode?: number }).statusCode === 'number'
         ? (err as { statusCode: number }).statusCode
         : 500
+    // 5xx / unknown KEEPS the audit-4 M2 scrub: raw pg errors carry constraint
+    // and table names, and the post-commit internal-invariant guards throw
+    // "internal: …" strings — neither may reach the client. Fastify already
+    // logged the real error at error level. Only the envelope SHAPE changed
+    // ({statusCode,error,message} → {code,message}); the message stays the
+    // generic leak-free constant.
     if (resolved >= 500) {
-      reply.code(resolved).send({
-        statusCode: resolved,
-        error: 'Internal Server Error',
-        message: 'Internal Server Error',
-      })
+      reply.code(500).send({ code: 500, message: 'Internal Server Error' })
       return
     }
-    reply.send(err)
+    // 4xx non-domain: schema-validation 400, invalid-JSON 400 (the original
+    // BUG-9 path), invalid-cursor 400, body-limit 413, method-not-allowed
+    // 405, … Fastify's own messages on these are client-safe (validation /
+    // parse text only — pg internals are 5xx and scrubbed above).
+    reply.code(resolved).send({ code: resolved, message: err.message })
+  })
+
+  // Route-miss / unknown path / unregistered method → the SAME {code,message}
+  // envelope (BUG-9: was Fastify-default {statusCode,error,message}). fp()
+  // un-encapsulates so this notFound handler is global, like setErrorHandler.
+  fastify.setNotFoundHandler((_req, reply) => {
+    reply.code(404).send({ code: 404, message: 'Route not found' })
   })
 }
 

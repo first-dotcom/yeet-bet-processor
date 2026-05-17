@@ -17,13 +17,19 @@ export interface MakeDbOptions {
   // benchmark) get the protection too without each having to thread config.
   connectionTimeoutMillis?: number
   statementTimeoutMs?: number
+  keepAlive?: boolean
+  keepAliveInitialDelayMillis?: number
+  maxLifetimeSeconds?: number
 }
 
 // Last-resort defaults: every makeDb caller (incl. scripts) is protected even
 // when it does not thread config. The Fastify path passes explicit config
-// values (which default to the same 5000 in config.ts).
+// values (which default to the same values in config.ts).
 const DEFAULT_CONNECTION_TIMEOUT_MS = 5000
 const DEFAULT_STATEMENT_TIMEOUT_MS = 5000
+const DEFAULT_POOL_KEEPALIVE = true
+const DEFAULT_POOL_KEEPALIVE_INITIAL_DELAY_MS = 10_000
+const DEFAULT_POOL_MAX_LIFETIME_SECONDS = 1800
 
 export function makeDb(opts: MakeDbOptions): DbContext {
   const pool = new pg.Pool({
@@ -33,6 +39,12 @@ export function makeDb(opts: MakeDbOptions): DbContext {
     connectionTimeoutMillis: opts.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS,
     // node-postgres applies statement_timeout per pooled connection.
     statement_timeout: opts.statementTimeoutMs ?? DEFAULT_STATEMENT_TIMEOUT_MS,
+    // `?? DEFAULT` (nullish) so an explicit `false` disables keepAlive — only
+    // an unset value falls back to the default.
+    keepAlive: opts.keepAlive ?? DEFAULT_POOL_KEEPALIVE,
+    keepAliveInitialDelayMillis:
+      opts.keepAliveInitialDelayMillis ?? DEFAULT_POOL_KEEPALIVE_INITIAL_DELAY_MS,
+    maxLifetimeSeconds: opts.maxLifetimeSeconds ?? DEFAULT_POOL_MAX_LIFETIME_SECONDS,
   })
 
   // audit-1 FIX 2 (HIGH): pg.Pool emits 'error' for idle pooled clients on

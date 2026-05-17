@@ -102,9 +102,9 @@ describe('request_body_limit_boundary', () => {
 // order D42 originally claimed ("schema cap trips before 413") is
 // body-size-dependent, not absolute. These pin the real production boundary.
 //
-// The 413 body is the Fastify-default envelope ({statusCode,error,message}),
-// NOT {code,message} — a BUG-9-class envelope inconsistency, accepted today
-// and deferred to phase d (see patterns.md "Structured-envelope discipline").
+// phase d 2/3 (D47): BUG-9 CLOSED — the 413 body is now the project
+// { code, message } envelope (code = HTTP status 413), NOT the Fastify-default
+// {statusCode,error,message}. See patterns.md "Structured-envelope discipline".
 
 describe('production_body_limit_boundary', () => {
   const PROD_LIMIT = 65536 // matches config.ts REQUEST_BODY_LIMIT_BYTES default
@@ -147,13 +147,14 @@ describe('production_body_limit_boundary', () => {
     expect(res.statusCode).toBe(413)
     expect(res.statusCode).not.toBe(403) // HMAC never ran
     expect(res.statusCode).not.toBe(400) // schema never ran
-    // Fastify-default envelope ({statusCode,code:'FST_ERR_…',error,message}),
-    // NOT the project domain envelope ({code:<number>,message}). Distinguish
-    // by: numeric `code` absent + Fastify's `statusCode`/`error` present.
+    // BUG-9 closed: project { code:<number>, message } envelope (code = HTTP
+    // status 413), NOT the Fastify-default {statusCode,error,message}.
     const body = res.json()
-    expect(body).toHaveProperty('statusCode', 413)
-    expect(body).toHaveProperty('error') // project {code,message} has no `error`
-    expect(typeof body.code).not.toBe('number') // Fastify code is a string id
+    expect(body).toHaveProperty('code', 413)
+    expect(typeof body.code).toBe('number')
+    expect(typeof body.message).toBe('string')
+    expect(body).not.toHaveProperty('statusCode')
+    expect(body).not.toHaveProperty('error')
   })
 
   test('body_under_prod_limit_schema_gates_maxitems', async () => {

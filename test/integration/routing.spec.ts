@@ -122,7 +122,7 @@ describe('currency_case_sensitivity', () => {
     await app.close()
   })
 
-  test('currency_case_lowercase_returns_404', async () => {
+  test('currency_case_lowercase_returns_422', async () => {
     const { rawBody, authHeader } = sign({ user_id: TEST_USER, currency: 'usd' })
     const res = await app.inject({
       method: 'POST',
@@ -130,7 +130,7 @@ describe('currency_case_sensitivity', () => {
       headers: { 'content-type': 'application/json', authorization: authHeader },
       payload: rawBody,
     })
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 

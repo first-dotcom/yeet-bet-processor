@@ -580,7 +580,7 @@ describe('process_account_not_found', () => {
     await app.close()
   })
 
-  test('bet_to_unknown_user_returns_404_code_103_no_rows', async () => {
+  test('bet_to_unknown_user_returns_422_code_103_no_rows', async () => {
     const ghost = '90000000-0000-4000-8000-000000000001'
     const { rawBody, authHeader } = sign({
       user_id: `nobody-${Date.now()}`,
@@ -591,7 +591,7 @@ describe('process_account_not_found', () => {
       actions: [{ action: 'bet', amount: 1, action_id: ghost }],
     })
     const res = await post(rawBody, authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
     const ctx = dbCtx()
     try {
@@ -1179,7 +1179,7 @@ describe('process_win_unknown_user', () => {
     await app.close()
   })
 
-  test('win_for_unknown_user_returns_404_code_103', async () => {
+  test('win_for_unknown_user_returns_422_code_103', async () => {
     const r = sign({
       user_id: `nobody-${Date.now()}`,
       currency: 'USD',
@@ -1189,11 +1189,11 @@ describe('process_win_unknown_user', () => {
       actions: [{ action: 'win', amount: 10, action_id: 'c1000000-0000-4000-8000-000000000001' }],
     })
     const res = await post(r.rawBody, r.authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 
-  test('mixed_bet_win_for_unknown_user_returns_404_code_103', async () => {
+  test('mixed_bet_win_for_unknown_user_returns_422_code_103', async () => {
     const r = sign({
       user_id: `nobody2-${Date.now()}`,
       currency: 'USD',
@@ -1206,7 +1206,7 @@ describe('process_win_unknown_user', () => {
       ],
     })
     const res = await post(r.rawBody, r.authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 })
@@ -2696,7 +2696,7 @@ describe('process_rollback_misc', () => {
     await app.close()
   })
 
-  test('K1_rollback_to_unknown_user_returns_404_code_103', async () => {
+  test('K1_rollback_to_unknown_user_returns_422_code_103', async () => {
     await resetDbForTest({ databaseUrl: TEST_DB_URL, accountsToSeed: [] })
     app = await buildApp({ secret: TEST_SECRET, db: { databaseUrl: TEST_DB_URL }, logger: false })
     const r = sign({
@@ -2714,7 +2714,7 @@ describe('process_rollback_misc', () => {
       ],
     })
     const res = await post(r.rawBody, r.authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 
@@ -3158,7 +3158,7 @@ describe('process_l1_unknown_currency_actions', () => {
     await app.close()
   })
 
-  test('known_user_unknown_currency_with_actions_returns_404_code_103', async () => {
+  test('known_user_unknown_currency_with_actions_returns_422_code_103', async () => {
     const { rawBody, authHeader } = sign({
       user_id: U,
       currency: 'EUR', // account exists only for USD
@@ -3168,7 +3168,7 @@ describe('process_l1_unknown_currency_actions', () => {
       actions: [{ action: 'bet', amount: 100, action_id: '1e000000-0000-4000-8000-00000000000a' }],
     })
     const res = await post(rawBody, authHeader)
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(422)
     expect(res.json()).toEqual({ code: 103, message: 'Account not found' })
   })
 })

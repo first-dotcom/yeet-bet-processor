@@ -109,7 +109,7 @@ HMAC plugin (`src/plugins/hmac.ts`) throws `Error` with `statusCode: 403` and ne
 
 ---
 
-### BUG-9: "Invalid JSON" path still leaks the Fastify default envelope — KNOWN GAP, deferred ([[decisions#D36]])
+### BUG-9: "Invalid JSON" path still leaks the Fastify default envelope — ✅ RESOLVED (phase d 2/3, [[decisions#D47]])
 
 **What happened:** `src/plugins/hmac.ts`'s `application/json` content-type parser, on a request with a VALID HMAC signature but a malformed JSON body, fails with a raw `Error & { statusCode: 400 }` → Fastify default envelope (`{"statusCode":400,"error":"Bad Request","message":...}`). Same class as the now-closed BUG-6/BUG-7: every other domain error is `{code,message}` but this one is the Fastify default.
 
@@ -118,6 +118,8 @@ HMAC plugin (`src/plugins/hmac.ts`) throws `Error` with `statusCode: 403` and ne
 **How to avoid:** Convert it to a `DomainError` subclass with a reserved code (a future decision, e.g. `INVALID_JSON` mapped to 400). Deliberately deferred: b5.1's scope locked the new codes to 204/205 ([[decisions#D34]]/[[decisions#D35]]); this path is asserted by an HMAC-contract test (`auth.spec.ts → sig_check_runs_before_json_parse__good_sig_with_malformed_json_returns_400`) and changing its body shape needs its own decision + test update. Tracked in [[decisions#D36]]; NOT bundled into the b5 commit. The 403 HMAC-failure empty-body path is a separate, deliberate spec exception (must NOT become `{code,message}`).
 
 **Test that would have caught it:** An exact-bytes assertion on the good-sig + malformed-JSON response body (current test asserts only `statusCode === 400`).
+
+**Resolution (phase d 2/3, [[decisions#D47]] §2):** the deferred "one normalization pass" shipped. `setErrorHandler` normalizes EVERY non-domain, non-403 error to `{ code, message }` (synthetic `code` = HTTP status, NOT a new `ErrorCode`); a global `setNotFoundHandler` does the same for route-miss/unknown-method. Invalid-JSON 400 is now `{code:400,message:"Invalid JSON"}`. The 5xx audit-4 M2 message scrub is preserved (only the envelope shape changed). The 403 HMAC-failure empty-body path stays the single deliberate exception. Closes the BUG-6/BUG-7/BUG-9 envelope-inconsistency class. Status: **CLOSED.**
 
 ---
 

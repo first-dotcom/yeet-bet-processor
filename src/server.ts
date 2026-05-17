@@ -8,6 +8,7 @@ import errorHandlerPlugin from './plugins/error-handler.js'
 import { hmacPlugin } from './plugins/hmac.js'
 import { healthRoute } from './routes/health.route.js'
 import { processRoute } from './routes/process.route.js'
+import { readyRoute } from './routes/ready.route.js'
 import { rtpCasinoRoute } from './routes/rtp-casino.route.js'
 import { rtpUsersRoute } from './routes/rtp-users.route.js'
 import { DEFAULT_SAFETY_MARGIN_MS, refreshRtpRollup } from './services/rtp-refresh.service.js'
@@ -20,6 +21,9 @@ export interface BuildAppDbOptions {
   poolMin?: number
   poolConnectionTimeoutMs?: number
   poolStatementTimeoutMs?: number
+  poolKeepAlive?: boolean
+  poolKeepAliveInitialDelayMs?: number
+  poolMaxLifetimeSeconds?: number
 }
 
 // D46-4: RTP scheduled-rollup worker wiring. DISABLED by default — the
@@ -91,11 +95,19 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
       ...(opts.db.poolStatementTimeoutMs !== undefined
         ? { poolStatementTimeoutMs: opts.db.poolStatementTimeoutMs }
         : {}),
+      ...(opts.db.poolKeepAlive !== undefined ? { poolKeepAlive: opts.db.poolKeepAlive } : {}),
+      ...(opts.db.poolKeepAliveInitialDelayMs !== undefined
+        ? { poolKeepAliveInitialDelayMs: opts.db.poolKeepAliveInitialDelayMs }
+        : {}),
+      ...(opts.db.poolMaxLifetimeSeconds !== undefined
+        ? { poolMaxLifetimeSeconds: opts.db.poolMaxLifetimeSeconds }
+        : {}),
     })
   }
   await app.register(hmacPlugin, { secret: opts.secret })
   await app.register(errorHandlerPlugin)
   await app.register(healthRoute)
+  await app.register(readyRoute)
   await app.register(processRoute)
   await app.register(rtpUsersRoute, { rtpMaxRangeDays: opts.rtpMaxRangeDays ?? 90 })
   await app.register(rtpCasinoRoute, { rtpMaxRangeDays: opts.rtpMaxRangeDays ?? 90 })
@@ -270,6 +282,73 @@ function isEntrypoint(): boolean {
   }
 }
 
+// ── Shutdown + fatal-handler primitives (phase d 3/3, audit-4 N5) ──────────
+// Exported so they are unit-testable: the `if (isEntrypoint())` block below
+// never runs under vitest (isEntrypoint() is false), so the production wiring
+// itself can't be exercised — but these can, with injected close/exit/log.
+
+interface ShutdownLog {
+  info(obj: object, msg?: string): void
+  error(obj: object, msg?: string): void
+}
+interface FatalLog extends ShutdownLog {
+  fatal(obj: object, msg?: string): void
+}
+
+export interface GracefulShutdownDeps {
+  // Resolves once the server has fully closed (Fastify app.close()).
+  close: () => Promise<void>
+  // Process exit, injected so tests assert the code without killing vitest.
+  exit: (code: number) => void
+  log: ShutdownLog
+  // Hard cap (ms): if close() outlives this, force-exit(1) instead of letting
+  // Docker SIGKILL at its stop-grace deadline.
+  timeoutMs: number
+}
+
+// Race app.close() against timeoutMs. close-wins → exit(0); timeout or a
+// close() rejection → log + exit(1). The timeout uses a RESOLVING sentinel
+// (never a rejecting promise) and the timer is always cleared, so a late
+// timer can never become an unhandled rejection after close() already won.
+export async function gracefulShutdown(signal: string, deps: GracefulShutdownDeps): Promise<void> {
+  deps.log.info({ signal }, 'shutdown initiated')
+  const TIMED_OUT = Symbol('timed_out')
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutP = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), deps.timeoutMs)
+  })
+  try {
+    const outcome = await Promise.race([deps.close().then(() => 'closed' as const), timeoutP])
+    if (timer !== undefined) clearTimeout(timer)
+    if (outcome === TIMED_OUT) {
+      deps.log.error({ signal, timeoutMs: deps.timeoutMs }, 'shutdown timed out — forcing exit')
+      deps.exit(1)
+      return
+    }
+    deps.log.info({ signal }, 'shutdown complete')
+    deps.exit(0)
+  } catch (err) {
+    if (timer !== undefined) clearTimeout(timer)
+    deps.log.error({ err }, 'shutdown failed — forcing exit')
+    deps.exit(1)
+  }
+}
+
+// uncaughtException / unhandledRejection are NOT swallowed: log.fatal, then
+// attempt the same graceful shutdown; if that itself fails, hard exit(1). The
+// "never-ending system" guarantee is delivered by docker-compose
+// `restart: unless-stopped`, NOT by pretending the fault did not happen.
+export function handleFatal(
+  label: string,
+  payload: object,
+  log: FatalLog,
+  runShutdown: (signal: string) => Promise<void>,
+  exit: (code: number) => void,
+): void {
+  log.fatal(payload, `${label} — terminating`)
+  runShutdown(label).catch(() => exit(1))
+}
+
 if (isEntrypoint()) {
   // Entrypoint is the only place outside Pino allowed to write to stderr —
   // ConfigError fires during module load, before any logger exists.
@@ -283,6 +362,9 @@ if (isEntrypoint()) {
         poolMin: config.DATABASE_POOL_MIN,
         poolConnectionTimeoutMs: config.DATABASE_CONNECTION_TIMEOUT_MS,
         poolStatementTimeoutMs: config.DATABASE_STATEMENT_TIMEOUT_MS,
+        poolKeepAlive: config.DATABASE_POOL_KEEPALIVE,
+        poolKeepAliveInitialDelayMs: config.DATABASE_POOL_KEEPALIVE_INITIAL_DELAY_MS,
+        poolMaxLifetimeSeconds: config.DATABASE_POOL_MAX_LIFETIME_SECONDS,
       },
       logger: { level: config.LOG_LEVEL },
       bodyLimit: config.REQUEST_BODY_LIMIT_BYTES,
@@ -296,13 +378,27 @@ if (isEntrypoint()) {
       rtpWorker: { enabled: true, refreshIntervalMs: config.RTP_REFRESH_INTERVAL_MS },
     })
 
-    const shutdown = async (signal: string) => {
-      app.log.info({ signal }, 'shutting down')
-      await app.close()
-      process.exit(0)
-    }
-    process.on('SIGTERM', () => shutdown('SIGTERM'))
-    process.on('SIGINT', () => shutdown('SIGINT'))
+    const onSignal = (signal: string): Promise<void> =>
+      gracefulShutdown(signal, {
+        close: () => app.close(),
+        exit: (code) => process.exit(code),
+        log: app.log,
+        timeoutMs: config.SHUTDOWN_TIMEOUT_MS,
+      })
+    process.on('SIGTERM', () => {
+      void onSignal('SIGTERM')
+    })
+    process.on('SIGINT', () => {
+      void onSignal('SIGINT')
+    })
+    // Last-resort fail-safes: a stray throw/rejection must log + cleanly tear
+    // down (docker-compose then restarts), never silently wedge the process.
+    process.on('uncaughtException', (err) => {
+      handleFatal('uncaughtException', { err }, app.log, onSignal, (code) => process.exit(code))
+    })
+    process.on('unhandledRejection', (reason) => {
+      handleFatal('unhandledRejection', { reason }, app.log, onSignal, (code) => process.exit(code))
+    })
 
     try {
       await app.listen({ host: '0.0.0.0', port: config.PORT })

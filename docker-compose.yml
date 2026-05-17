@@ -7,6 +7,12 @@ services:
       POSTGRES_DB: yeet
     ports: ["5433:5432"]           # host:container — host 5433 to avoid system Postgres on 5432
     volumes: [pgdata:/var/lib/postgresql/data]
+    # The production data DB must survive a crash
+    # / daemon restart to honor the spec "never-ending system" requirement —
+    # symmetric with `app` (already unless-stopped). `migrate` stays restart:"no"
+    # (one-shot); `db_test` is left unset (ephemeral tmpfs test-only infra, not
+    # part of the production surface).
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U yeet"]
       interval: 5s

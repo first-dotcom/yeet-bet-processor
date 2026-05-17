@@ -9,6 +9,9 @@ export interface DbPluginOptions {
   poolMin?: number
   poolConnectionTimeoutMs?: number
   poolStatementTimeoutMs?: number
+  poolKeepAlive?: boolean
+  poolKeepAliveInitialDelayMs?: number
+  poolMaxLifetimeSeconds?: number
 }
 
 declare module 'fastify' {
@@ -28,6 +31,13 @@ const dbPlugin: FastifyPluginAsync<DbPluginOptions> = async (fastify, opts) => {
       : {}),
     ...(opts.poolStatementTimeoutMs !== undefined
       ? { statementTimeoutMs: opts.poolStatementTimeoutMs }
+      : {}),
+    ...(opts.poolKeepAlive !== undefined ? { keepAlive: opts.poolKeepAlive } : {}),
+    ...(opts.poolKeepAliveInitialDelayMs !== undefined
+      ? { keepAliveInitialDelayMillis: opts.poolKeepAliveInitialDelayMs }
+      : {}),
+    ...(opts.poolMaxLifetimeSeconds !== undefined
+      ? { maxLifetimeSeconds: opts.poolMaxLifetimeSeconds }
       : {}),
   })
   await pool.query('SELECT 1')

@@ -29,6 +29,13 @@
       "when": 1779037231898,
       "tag": "0003_rtp_rollup",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1779046121250,
+      "tag": "0004_balance_check",
+      "breakpoints": true
     }
   ]
 }
