@@ -482,7 +482,8 @@ sequenceDiagram
     participant DB
     Client->>API: POST /process [A new, B replay, C rollback]
     API->>Wallet: processActions([A, B, C])
-    Wallet->>DB: BEGIN; SELECT ... FOR UPDATE
+    Wallet->>DB: BEGIN
+    Wallet->>DB: SELECT ... FOR UPDATE accounts
     Wallet->>DB: SELECT existing rows for A, B, C action_ids
     Wallet->>Wallet: classify: A=NEW, B=REPLAY, C=NEW
     Wallet->>Wallet: Pass 1 funding (NEW bets) + Pass 2 in order
@@ -738,13 +739,14 @@ conscious scope decision with a known production fix.
    scales past the throughput target.
 
 3. **Cross-hour `game_id` reuse in the rounds count.** `COUNT(DISTINCT
-   game_id)` is non-additive across bucket boundaries. If the same `game_id`
-   appears in two hour-buckets (a `game_id` is generated unique per round, so
-   this does not happen in normal play), the rollup's sum of per-bucket
-   distinct counts is one more than a whole-window distinct count.
-   Deterministic, zero in tests / runner / benchmark / normal play, and
-   pinned by reconciliation tests. Production fix: monthly partitioning of the
-   `actions` table for whole-window distinct scans.
+   game_id)` is not additive across hour-bucket boundaries — a round whose
+   applied bets span two hour-buckets is counted once per bucket, producing
+   an overcount. `total_bet`, `total_win`, and `rtp` are exact; only the
+   `rounds` field is affected. The frequency in production depends on how
+   often a `game_id` has applied bets straddling an hour boundary — near zero
+   for single-bet rounds, non-zero for session-style games with bets spanning
+   a clock hour. Production fix: see the rounds counting item in the
+   Production roadmap below (two alternative paths).
 
 4. **Cross-account `action_id` existence signal.** `/process` may reveal
    whether an `action_id` exists *somewhere* in the system — never its amount,
@@ -932,6 +934,20 @@ real deployment:
 - Rate limiting + replay protection (nonce/timestamp in the signed body).
 - A multi-stage prod-minimal Docker image (`--omit=dev` runtime stage).
 - Wallet-level reconciliation pass (closes the cross-round exploit).
+- **Exact rounds counting (closes residual #3).** Two alternative paths —
+  mutually exclusive, pick one:
+  - *Surgical fix on plain PostgreSQL:* add the `postgresql-hll` extension
+    and store a mergeable HyperLogLog sketch per bucket instead of an integer
+    count. HLL union is rollback-correct via the existing worker
+    recompute-overwrite machinery, exact in sparse mode (the normal case for
+    per-bucket cardinalities), and ~±0.8% at extreme analytical scale. No
+    schema growth liability; the custom worker is retained with minor changes.
+  - *Full infrastructure upgrade:* adopt TimescaleDB 2.7+. Continuous
+    aggregates with native DISTINCT support eliminate residual #3 entirely;
+    automatic refresh policies replace the custom worker; built-in hypertable
+    time-partitioning handles billion-row history natively and supersedes the
+    manual partitioning item above. Best adopted as a greenfield infrastructure
+    choice rather than a retrofit to this codebase.
 
 ---
 
