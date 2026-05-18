@@ -773,6 +773,24 @@ conscious scope decision with a known production fix.
    is in place (`keepAlive`, `maxLifetimeSeconds`) and unit-tested for
    passthrough; a full proof needs production observation.
 
+9. **RTP read latency under write-burst contention.** The RTP overlay
+   serves pre-aggregated rollup buckets for fully-settled hours plus raw
+   `actions` rows for the still-mutable current hour. The worker absorbs new
+   writes into the rollup every 60 s (`RTP_REFRESH_INTERVAL_MS`); during that
+   window RTP reads scan the raw rows accumulated since the last tick. Under
+   sustained high-throughput write bursts (hundreds of thousands of rows in a
+   minute) combined with high-concurrency reads (100+ concurrent RTP queries),
+   the bloated edge slice dominates read latency until the next worker tick.
+   In realistic production workloads (high write throughput + lower read
+   concurrency from admin reports) this is invisible — the canonical RTP
+   benchmark scenarios still pass the 200 ms gate comfortably (see
+   Performance results). Production mitigations: (a) a shorter worker tick
+   interval (60 s → 5 s) for write-heavy deployments; (b) a read replica for
+   RTP queries to isolate OLAP load from `/process` writes (addresses
+   resource contention, not the recent-tail raw-scan cost itself); (c) finer
+   bucket granularity (5-minute buckets instead of hourly) shrinks the
+   worst-case raw tail proportionally.
+
 Additional smaller scope cuts: window-wide `SUM(amount)` could exceed
 `MAX_SAFE_INTEGER` at billions of rows (safe at seed/runner scale; fix:
 string-encode large sums on the wire); no rate limiting; no replay protection
@@ -794,19 +812,19 @@ RTP reports p99 < 200 ms.
 | `/process` bet + win | 80 ms | < 100 ms | **PASS** (~1814 rps) |
 | `/process` throughput | ~1925 rps | ≥ 3000 rps | env-bound MISS — see residuals |
 | `/process` idempotency replay | 53 ms | < 100 ms | **PASS** (~2820 rps; cached path) |
-| `/reports/rtp/users` @ 100 conns | 43 ms | < 200 ms | **PASS** (~4000 rps) |
-| `/reports/rtp/casino` @ 100 conns | 29 ms | < 200 ms | **PASS** (~5400 rps) |
+| `/reports/rtp/users` @ 100 conns | 173 ms | < 200 ms | **PASS** (~1275 rps) |
+| `/reports/rtp/casino` @ 100 conns | 91 ms | < 200 ms | **PASS** (~2131 rps) |
 
-The two RTP figures are the **RTP-only investigation curve** best case
-(worst-of-both-window, dedicated harness, zero write pollution); the realistic
-historical window is faster still (casino 22 ms, per-user 43 ms @ 100 conns).
-The canonical end-to-end `npm run benchmark` reports higher RTP p99 on this
-dev box — ~91 ms casino / ~173 ms per-user @ 100 conns — still comfortably
-**PASS** the 200 ms gate; the gap is the 60 s measure window spanning a full
-worker tick + back-to-back scenarios, not the read path (single-request RTP
-is ~23 ms). The single-query casino aggregate went from 1726 ms (pre-rollup)
-to single-digit ms, with the overlay proven byte-for-byte equal to the raw
-query at 2M rows. Full curves + the canonical reordered table are in the
+The two RTP figures are the canonical `npm run benchmark` numbers on this
+dev box — both comfortably **PASS** the 200 ms gate. An RTP-only
+investigation curve (dedicated harness, 30 s window, zero write pollution,
+post-`ANALYZE`) reports ~29 ms casino / ~43 ms per-user @ 100 conns on the
+same hardware — that is the read path's intrinsic best case. The canonical
+run is higher because its 60 s measure window always spans a full worker
+tick + incremental recompute and runs back-to-back scenarios; single-request
+RTP at rest is ~23 ms (rollup-served). The single-query casino aggregate
+went from 1726 ms (pre-rollup) to single-digit ms, with the overlay proven
+byte-for-byte equal to the raw query at 2M rows. Full curves are in the
 curated [`scripts/benchmark-results.md`](scripts/benchmark-results.md).
 
 **Methodology.** `npm run benchmark` runs autocannon with a 30 s discarded
@@ -900,7 +918,10 @@ real deployment:
   of total history).
 - Pre-rollback TTL with explicit nullification of unmatched rows.
 - Multi-tenant HMAC: per-provider keys with rotation.
-- Read replicas for RTP queries.
+- Read replicas for RTP queries — isolates analytical RTP read load from
+  OLTP `/process` writes. Addresses resource contention; the recent-write-tail
+  latency is a separate concern bounded by the worker tick interval (see Known
+  residuals #9).
 - Snapshot-isolated pagination for cross-page transactional consistency.
 - Mutation testing (Stryker).
 - `ETag` / `Cache-Control` on the RTP read endpoints.
