@@ -279,9 +279,14 @@ const SKIPPED = (cutoff: Date, lastRefreshAt: Date): RefreshResult => ({
 
 // Read the singleton state defensively — do NOT assume the migration seed row
 // exists: INSERT … ON CONFLICT DO NOTHING then SELECT.
-async function readState(tx: Tx): Promise<{ cutoff: Date; lastRefreshAt: Date | null }> {
+async function readState(
+  tx: Tx,
+): Promise<{ cutoff: Date; backfilled: boolean; lastRefreshAt: Date | null }> {
   await tx.execute(sql`INSERT INTO rtp_refresh_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
-  const r = await rows(tx, sql`SELECT cutoff, last_refresh_at FROM rtp_refresh_state WHERE id = 1`)
+  const r = await rows(
+    tx,
+    sql`SELECT cutoff, backfilled, last_refresh_at FROM rtp_refresh_state WHERE id = 1`,
+  )
   const row = r[0]
   if (row === undefined) {
     // Unreachable in practice (we just upserted id=1) — defensive narrowing.
@@ -289,6 +294,7 @@ async function readState(tx: Tx): Promise<{ cutoff: Date; lastRefreshAt: Date | 
   }
   return {
     cutoff: new Date(row.cutoff as string),
+    backfilled: row.backfilled === true,
     lastRefreshAt: row.last_refresh_at ? new Date(row.last_refresh_at as string) : null,
   }
 }
@@ -324,7 +330,19 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
     }
 
     // 3. Defensive singleton read.
-    const { cutoff } = await readState(tx)
+    const { cutoff, backfilled } = await readState(tx)
+
+    // Self-heal: when persisted state says the rollup was never backfilled —
+    // or was reset (e.g. a bulk import that bypassed the /process write path,
+    // `npm run seed:bench`) — promote ANY refresh to the chunked backfill
+    // path. The forward-only incremental window cannot retro-aggregate rows
+    // inserted behind the cutoff, and an un-chunked whole-history incremental
+    // scan would blow the pooled statement_timeout (which is exactly why the
+    // chunked backfill path exists). server.ts's scheduled tick passes no
+    // `backfill` flag, so without this the worker would never re-prime a
+    // reset rollup. One-shot: the final UPDATE below re-sets backfilled=true,
+    // so subsequent ticks return to the cheap incremental path.
+    const effectiveBackfill = opts.backfill === true || !backfilled
 
     // 4. new_cutoff = now() − lagMs (computed in SQL so it is the DB clock,
     // consistent with created_at). This lag closes the uuid-PK
@@ -346,7 +364,7 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
 
     // 5. No new fully-settled rows since the last cutoff (and not a backfill):
     // nothing to do. Still stamp last_refresh_at so liveness is observable.
-    if (!opts.backfill && newCutoff.getTime() <= cutoff.getTime()) {
+    if (!effectiveBackfill && newCutoff.getTime() <= cutoff.getTime()) {
       await tx.execute(sql`UPDATE rtp_refresh_state SET last_refresh_at = now() WHERE id = 1`)
       return {
         skipped: false,
@@ -363,7 +381,7 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
     let affectedUserBuckets = 0
     let affectedCasinoBuckets = 0
 
-    if (opts.backfill) {
+    if (effectiveBackfill) {
       // Backfill: walk created_at forward in BACKFILL_CHUNK_DAYS-wide windows
       // from the earliest action (treat the prior cutoff as epoch) up to
       // newCutoff, recomputing+UPSERTing each window's affected keys. No
@@ -428,7 +446,7 @@ export async function refreshRtpRollup(db: Db, opts: RefreshOptions = {}): Promi
 
     // 9. Advance the high-water mark + stamp liveness.
     await tx.execute(
-      sql`UPDATE rtp_refresh_state SET cutoff = ${newCutoff.toISOString()}::timestamptz, last_refresh_at = now(), backfilled = (backfilled OR ${opts.backfill === true}) WHERE id = 1`,
+      sql`UPDATE rtp_refresh_state SET cutoff = ${newCutoff.toISOString()}::timestamptz, last_refresh_at = now(), backfilled = (backfilled OR ${effectiveBackfill}) WHERE id = 1`,
     )
 
     return {

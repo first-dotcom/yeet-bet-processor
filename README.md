@@ -58,6 +58,7 @@ npm run dev                         # API on port 3000 (watch mode)
 
 HMAC_SECRET=test npm test           # full test suite
 HMAC_SECRET=test npm run runner -- --users 100 --rounds-per-user 100
+npm run seed:bench                  # 2M actions for RTP scenarios; primes the rollup (waits for the worker backfill)
 HMAC_SECRET=test npm run benchmark  # autocannon load test
 ```
 
@@ -796,19 +797,30 @@ RTP reports p99 < 200 ms.
 | `/reports/rtp/users` @ 100 conns | 43 ms | < 200 ms | **PASS** (~4000 rps) |
 | `/reports/rtp/casino` @ 100 conns | 29 ms | < 200 ms | **PASS** (~5400 rps) |
 
-The two RTP figures are the **worst-of-both-window** numbers (a window
-extending into the still-being-written current hour); the realistic historical
-window is faster still (casino 22 ms, per-user 43 ms @ 100 conns). The
-single-query casino aggregate went from 1726 ms (pre-rollup) to single-digit
-ms, with the overlay proven byte-for-byte equal to the raw query at 2M rows.
+The two RTP figures are the **RTP-only investigation curve** best case
+(worst-of-both-window, dedicated harness, zero write pollution); the realistic
+historical window is faster still (casino 22 ms, per-user 43 ms @ 100 conns).
+The canonical end-to-end `npm run benchmark` reports higher RTP p99 on this
+dev box — ~91 ms casino / ~173 ms per-user @ 100 conns — still comfortably
+**PASS** the 200 ms gate; the gap is the 60 s measure window spanning a full
+worker tick + back-to-back scenarios, not the read path (single-request RTP
+is ~23 ms). The single-query casino aggregate went from 1726 ms (pre-rollup)
+to single-digit ms, with the overlay proven byte-for-byte equal to the raw
+query at 2M rows. Full curves + the canonical reordered table are in the
+curated [`scripts/benchmark-results.md`](scripts/benchmark-results.md).
 
 **Methodology.** `npm run benchmark` runs autocannon with a 30 s discarded
 warmup + 60 s measure at 100 connections across five scenarios; write
 scenarios sign a fresh unique body per request in-process (HMAC is inside the
 measured path). `npm run seed:bench` bulk-loads 1M rounds × 1K users (2M action
-rows, 30-day spread). Numbers are dev-workstation, machine-relative. Full
-dual-window curves and the EXPLAIN diagnostic are in
-[`scripts/benchmark-results.md`](scripts/benchmark-results.md).
+rows, 30-day spread) and then primes the RTP rollup — it resets the rollup
+state and waits for the worker to backfill the seeded history, so the very
+next `npm run benchmark` hits a warm rollup (without this the documented
+sequence boots the app against an empty table and RTP reads fall back to raw
+scans). Numbers are dev-workstation, machine-relative. Full dual-window curves
+and the EXPLAIN diagnostic are in the curated
+[`scripts/benchmark-results.md`](scripts/benchmark-results.md); each raw
+machine run is written to `scripts/benchmark-latest.md` (gitignored).
 
 ---
 

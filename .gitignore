@@ -6,6 +6,7 @@ coverage/
 *.log
 .DS_Store
 benchmark-results.txt
+scripts/benchmark-latest.md
 test-results.txt
 schema-dump.txt
 error.txt
